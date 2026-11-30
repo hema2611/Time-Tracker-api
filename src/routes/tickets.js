@@ -12,6 +12,7 @@ import crypto from 'node:crypto'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
+import { officeToday } from '../officeTime.js'
 
 const r = Router()
 
@@ -89,9 +90,15 @@ const createBody = z.object({ project_id: z.coerce.number().int().positive({ mes
 const editBody = z.object(fields)
 
 // ---------- helpers ----------
-async function getTicket(id) {
+// Without edit access, people only see tickets assigned to them or raised by them.
+const MINE_SQL = '(t.created_by = ? OR EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))'
+async function getTicket(id, req) {
   const [t] = await query('SELECT * FROM tickets WHERE id = ?', [id])
   if (!t) throw fail(404, 'Ticket not found.')
+  if (req && !perms(req).edit) {
+    const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${MINE_SQL}`, [t.id, req.user.id, req.user.id])
+    if (!ok) throw fail(404, 'Ticket not found.')
+  }
   return t
 }
 async function myEmployeeId(userId) {
@@ -153,9 +160,12 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   const q = req.query
   if (Number(q.project_id)) { where.push('t.project_id = ?'); params.push(Number(q.project_id)) }
   if (TYPES.includes(q.type)) { where.push('t.type = ?'); params.push(q.type) }
+  // Due filter: overdue = past its due date and not completed (office today); nodue = no due date set.
+  if (q.due === 'overdue') { where.push("t.due_date < ? AND t.status <> 'completed'"); params.push(officeToday()) }
+  if (q.due === 'nodue') where.push('t.due_date IS NULL')
   if (PRIORITIES.includes(q.priority)) { where.push('t.priority = ?'); params.push(q.priority) }
   if (q.q?.trim()) { where.push('(t.ticket_no LIKE ? OR t.title LIKE ?)'); params.push(`%${q.q.trim()}%`, `%${q.q.trim()}%`) }
-  if (q.mine === '1') {
+  if (q.mine === '1' || !perms(req).edit) {
     where.push('(t.created_by = ? OR EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))')
     params.push(req.user.id, req.user.id)
   }
@@ -167,20 +177,25 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   const w2 = [...where], p2 = [...params]
   if (STATUSES.includes(q.status)) { w2.push('t.status = ?'); p2.push(q.status) }
   const rows = await query(
-    `SELECT t.id, t.ticket_no, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at,
+    `SELECT t.id, t.ticket_no, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at, t.created_by,
             p.name AS project_name,
             (SELECT COALESCE(SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END), 0) FROM ticket_time_logs WHERE ticket_id = t.id) AS seconds,
             (SELECT COUNT(*) FROM ticket_comments WHERE ticket_id = t.id) AS comments,
-            (SELECT COUNT(*) FROM ticket_attachments WHERE ticket_id = t.id) AS attachments
+            (SELECT COUNT(*) FROM ticket_attachments WHERE ticket_id = t.id) AS attachments,
+            (SELECT COUNT(*) FROM ticket_time_logs WHERE ticket_id = t.id AND ended_at IS NULL) AS running_timers
        FROM tickets t JOIN project_master p ON p.id = t.project_id
        ${w2.length ? `WHERE ${w2.join(' AND ')}` : ''}
       ORDER BY t.created_at ${q.sort === 'asc' ? 'ASC' : 'DESC'}, t.id ${q.sort === 'asc' ? 'ASC' : 'DESC'}`, p2)
   const tids = rows.map(t => t.id)
   const asg = tids.length ? await query(
-    `SELECT a.ticket_id, e.id, e.name, e.photo FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE ${inList(tids, 'a.ticket_id')} ORDER BY e.name`, tids) : []
+    `SELECT a.ticket_id, e.id, e.name, e.photo, e.user_id FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE ${inList(tids, 'a.ticket_id')} ORDER BY e.name`, tids) : []
   const by = new Map()
-  for (const a of asg) by.set(a.ticket_id, [...(by.get(a.ticket_id) || []), { id: a.id, name: a.name, photo: a.photo }])
-  res.json({ counts, total: Object.values(counts).reduce((a, b) => a + b, 0), tickets: rows.map(t => ({ ...t, seconds: Number(t.seconds), assignees: by.get(t.id) || [] })) })
+  for (const a of asg) by.set(a.ticket_id, [...(by.get(a.ticket_id) || []), { id: a.id, name: a.name, photo: a.photo, user_id: a.user_id }])
+  // is_mine: raised by or assigned to the signed-in user (they may drag it on the board).
+  res.json({ counts, total: Object.values(counts).reduce((a, b) => a + b, 0), tickets: rows.map(t => {
+    const assignees = by.get(t.id) || []
+    return { ...t, seconds: Number(t.seconds), running_timers: Number(t.running_timers), assignees, is_mine: t.created_by === req.user.id || assignees.some(a => a.user_id === req.user.id) }
+  }) })
 })
 
 // Raise a ticket (multipart: fields, files[], links JSON).
@@ -210,7 +225,7 @@ r.post('/', requirePerm('tickets', 'create'), receive, async (req, res) => {
 
 // Full detail.
 r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   const id = t.id
   const [[proj], assignees, attachments, comments, logs, events, activity, [creator]] = await Promise.all([
     query('SELECT name, client_name FROM project_master WHERE id = ?', [t.project_id]),
@@ -262,7 +277,7 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 
 // Edit details.
 r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   if (!perms(req).edit && t.created_by !== req.user.id) throw fail(403, 'Only the person who raised this ticket or an editor can change it.')
   const b = editBody.parse(req.body)
   await transaction(async tx => {
@@ -282,16 +297,29 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 // Status (editors, assignees, or whoever raised it).
 r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   const { status } = z.object({ status: z.enum(STATUSES) }).parse(req.body)
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   if (!perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
-  if (t.status === status) return res.json({ ok: true })
-  await query('UPDATE tickets SET status = ?, completed_at = ? WHERE id = ?', [status, status === 'completed' ? new Date() : null, t.id])
-  await log({ query }, t.id, req.user.id, 'status', `${LABEL[t.status]} → ${LABEL[status]}`)
-  res.json({ ok: true })
+  if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
+  let stopped = 0
+  await transaction(async tx => {
+    await tx.query('UPDATE tickets SET status = ?, completed_at = ? WHERE id = ?', [status, status === 'completed' ? new Date() : null, t.id])
+    await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status]} → ${LABEL[status]}`)
+    // Any status change stops every running or paused timer on the ticket. Who still has one?
+    const active = await tx.query(
+      `SELECT DISTINCT ev.user_id FROM ticket_time_events ev
+        WHERE ev.ticket_id = ? AND ev.id = (SELECT MAX(id) FROM ticket_time_events WHERE ticket_id = ev.ticket_id AND user_id = ev.user_id AND action <> 'manual')
+          AND ev.action IN ('start','resume','pause')`, [t.id])
+    await tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND ended_at IS NULL', [t.id])
+    for (const a of active) {
+      await tx.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [t.id, a.user_id, `Stopped automatically: ticket moved to ${LABEL[status]}`])
+    }
+    stopped = active.length
+  })
+  return res.json({ ok: true, stopped_timers: stopped })
 })
 
 r.delete('/:id', requirePerm('tickets', 'edit'), async (req, res) => {
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   const files = await query("SELECT stored_name FROM ticket_attachments WHERE ticket_id = ? AND kind = 'file'", [t.id])
   await query('DELETE FROM tickets WHERE id = ?', [t.id])
   files.forEach(f => fs.rm(path.join(DIR, path.basename(f.stored_name)), { force: true }, () => {}))
@@ -301,7 +329,7 @@ r.delete('/:id', requirePerm('tickets', 'edit'), async (req, res) => {
 // Attachments.
 r.post('/:id/attachments', requirePerm('tickets', 'view'), receive, async (req, res) => {
   try {
-    const t = await getTicket(req.params.id)
+    const t = await getTicket(req.params.id, req)
     const p = perms(req)
     if (!p.create && !p.edit && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'You cannot add attachments to this ticket.')
     const links = linksField.parse(req.body.links)
@@ -337,23 +365,29 @@ r.get('/files/:aid', requirePerm('tickets', 'view'), async (req, res) => {
 // Comments.
 r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
   const { body } = z.object({ body: z.string().trim().min(1, 'Write a comment.').max(5000) }).parse(req.body)
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   const { insertId } = await query('INSERT INTO ticket_comments (ticket_id, user_id, body) VALUES (?, ?, ?)', [t.id, req.user.id, body])
   res.status(201).json({ id: insertId })
 })
 
 // Timer: start / pause / resume / stop. One running timer per person across all tickets.
 r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
-  const b = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']), note: opt(1000) }).parse(req.body)
-  const t = await getTicket(req.params.id)
+  const b = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']), note: opt(1000), switch: z.boolean().optional() }).parse(req.body)
+  const t = await getTicket(req.params.id, req)
+  if (t.status === 'completed' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This ticket is completed. Move it back to another status to start a timer.')
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.user.id]) // one click at a time per person
     const s = await timerState(tx, t.id, req.user.id)
     const closeOpen = () => tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND user_id = ? AND ended_at IS NULL', [t.id, req.user.id])
     const openNew = async () => {
       const [other] = await tx.query(
-        'SELECT t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL AND l.ticket_id <> ? LIMIT 1', [req.user.id, t.id])
-      if (other) throw fail(409, `Your timer is running on ${other.ticket_no}. Pause or stop it first.`)
+        'SELECT t.id, t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL AND l.ticket_id <> ? LIMIT 1', [req.user.id, t.id])
+      if (other && !b.switch) throw fail(409, `Your timer is running on ${other.ticket_no}. Pause or stop it first.`)
+      if (other) {
+        // Switching: stop the other ticket's timer (time saved), then start here.
+        await tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND user_id = ? AND ended_at IS NULL', [other.id, req.user.id])
+        await tx.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [other.id, req.user.id, `Stopped automatically: switched to ${t.ticket_no}`])
+      }
       await tx.query('INSERT INTO ticket_time_logs (ticket_id, user_id, started_at, source) VALUES (?, ?, NOW(), "timer")', [t.id, req.user.id])
     }
     const event = () => tx.query('INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, ?, ?)', [t.id, req.user.id, b.action, b.note])
@@ -392,7 +426,7 @@ r.post('/:id/time', requirePerm('tickets', 'view'), async (req, res) => {
     minutes: z.coerce.number().int().min(1, 'Enter the time spent.').max(24 * 60, 'At most 24 hours in one entry.'),
     note: opt(1000),
   }).parse(req.body)
-  const t = await getTicket(req.params.id)
+  const t = await getTicket(req.params.id, req)
   const today = new Date(Date.now() + config.attendance.tzOffsetMinutes * 60000).toISOString().slice(0, 10)
   if (b.date > today) throw fail(400, 'You cannot log time for a future date.')
   // Hand-logged time is filed at 09:00 office time on that date (stored as UTC).
