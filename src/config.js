@@ -48,6 +48,8 @@ export default {
     lateMinutes: +(process.env.LATE_EVENT_MINUTES || 15),
     // Unproductive sites/apps above this many minutes a day get a "Checks" flag for the manager.
     unproductiveLimitMinutes: +(process.env.UNPRODUCTIVE_LIMIT_MINUTES || 60),
+    // Phone check-in this many minutes (or more) before the first PC activity gets a "Checks" flag.
+    checkinGapFlagMinutes: +(process.env.CHECKIN_GAP_FLAG_MINUTES || 15),
   },
   ai: {
     provider: (process.env.AI_PROVIDER || '').toLowerCase(),

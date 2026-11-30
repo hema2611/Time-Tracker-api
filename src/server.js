@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import express from 'express'
 import helmet from 'helmet'
 import cookieParser from 'cookie-parser'
@@ -8,6 +9,7 @@ import { requireAppHeader, requireAuth } from './middleware/auth.js'
 import authRoutes from './routes/auth.js'
 import agentRoutes from './routes/agent.js'
 import attendanceRoutes from './routes/attendance.js'
+import pushRoutes from './routes/push.js'
 import siteRuleRoutes from './routes/siteRules.js'
 import officeNetworkRoutes from './routes/officeNetworks.js'
 import roleRoutes from './routes/roles.js'
@@ -53,6 +55,7 @@ app.use('/api/reimbursements', requireAuth, reimbursementRoutes)
 app.use('/api/work-allotments', requireAuth, workAllotmentRoutes)
 app.use('/api/tickets', requireAuth, ticketRoutes)
 app.use('/api/attendance', requireAuth, attendanceRoutes)
+app.use('/api/push', requireAuth, pushRoutes)
 app.use('/api/site-rules', requireAuth, siteRuleRoutes)
 app.use('/api/office-networks', requireAuth, officeNetworkRoutes)
 
@@ -65,6 +68,11 @@ app.use((err, req, res, next) => {
   if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message })
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Bad request.' })
   console.error(err)
+  // Also kept in logs/errors.log (git-ignored) so problems can be looked at after the fact.
+  try { fs.mkdirSync('logs', { recursive: true }); fs.appendFileSync('logs/errors.log', `${new Date().toISOString()} ${req.method} ${req.originalUrl} user=${req.user?.id || '-'}
+${err.stack || err}
+
+`) } catch { /* logging must never break the reply */ }
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 

@@ -2,9 +2,9 @@
 // Admin and team leads also see anyone's day and the "team now" list.
 import { Router } from 'express'
 import { z } from 'zod'
-import { query } from '../db.js'
+import { query, audit } from '../db.js'
 import ExcelJS from 'exceljs'
-import { dayFor, monthFor, today } from '../attendance.js'
+import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour } from '../attendance.js'
 import config from '../config.js'
 
 const r = Router()
@@ -20,6 +20,48 @@ const IN_TRACKED = `role IN (${TRACKED.map(() => '?').join(', ')})`
 const dateParam = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a valid date.').optional()
 
 r.use((req, res, next) => req.user.role === 'client' ? res.status(403).json({ error: 'You do not have access to this.' }) : next())
+
+// ---- Manual check-in / check-out from the web (usually a phone) ----
+// Today's state for me: when I checked in / out, if at all.
+r.get('/checkin', async (req, res) => {
+  if (!tracked(req.user.role)) return res.json({ tracked: false })
+  const rows = await query('SELECT kind, occurred_at AS at FROM manual_checkins WHERE user_id = ? AND office_date = ?', [req.user.id, today()])
+  const at = k => { const x = rows.find(r => r.kind === k); return x ? new Date(x.at.replace(' ', 'T') + 'Z').toISOString() : null }
+  // For the phone check-in screen: shift, where this request comes from (office network or not), today's totals.
+  const d = await dayFor(req.user.id, today())
+  const here = placeOf(req.ip, null, await officeNetworks())
+  res.json({ tracked: true, date: today(), in: at('in'), out: at('out'),
+    shift: { start: officeStartHour, end: officeEndHour, minutes: d.officeDayMinutes },
+    here: { place: here.place, label: here.label },
+    day: { status: d.status, firstIn: d.firstIn, lastOut: d.lastOut, stillWorking: d.stillWorking, workMinutes: d.workMinutes,
+      breakMinutes: d.breakMinutes, notAtDeskMinutes: d.manual?.notAtDeskMinutes || 0, pcStarted: !!d.firstIn,
+      official: d.official, pcAfterCheckoutMinutes: d.manual?.pcAfterCheckoutMinutes || 0 } })
+})
+
+// Check in (first one of the day counts) or check out (latest one counts). The time is the server's, not the phone's.
+r.post('/checkin', async (req, res) => {
+  if (!tracked(req.user.role)) return res.status(403).json({ error: 'Attendance is not tracked for your login.' })
+  const b = z.object({
+    kind: z.enum(['in', 'out']),
+    lat: z.number().min(-90).max(90).optional(),
+    lon: z.number().min(-180).max(180).optional(),
+    acc: z.number().min(0).max(100000).optional(),
+  }).parse(req.body)
+  const date = today()
+  const [mine] = await query('SELECT kind FROM manual_checkins WHERE user_id = ? AND office_date = ? AND kind = ?', [req.user.id, date, 'in'])
+  // Check-out is optional and works if the day started anywhere: a phone check-in or the PC agent.
+  if (b.kind === 'out' && !mine && !(await dayFor(req.user.id, date)).firstIn) return res.status(400).json({ error: 'Your day has not started yet: check in or turn on your PC first.' })
+  if (b.kind === 'in' && mine) return res.status(400).json({ error: 'You have already checked in today.' })
+  const now = new Date().toISOString().slice(0, 23).replace('T', ' ')
+  const hasGps = b.lat !== undefined && b.lon !== undefined
+  const vals = [req.user.id, date, b.kind, now, String(req.ip || '').slice(0, 45), hasGps ? b.lat : null, hasGps ? b.lon : null,
+    hasGps && b.acc !== undefined ? Math.round(b.acc) : null, String(req.get('user-agent') || '').slice(0, 255)]
+  await query(
+    `INSERT INTO manual_checkins (user_id, office_date, kind, occurred_at, ip, lat, lon, acc, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE occurred_at = VALUES(occurred_at), ip = VALUES(ip), lat = VALUES(lat), lon = VALUES(lon), acc = VALUES(acc), device = VALUES(device)`, vals)
+  await audit({ query }, req, b.kind === 'in' ? 'manual_check_in' : 'manual_check_out', 'user', req.user.id, { gps: hasGps })
+  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString() })
+})
 
 // One person's day. Default: me, today.
 r.get('/day', async (req, res) => {
@@ -50,7 +92,7 @@ r.get('/team', async (req, res) => {
       status: date === today() ? d.status : null, firstIn: d.firstIn, lastOut: d.lastOut, stillWorking: d.stillWorking,
       workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes, awayWorkMinutes: d.awayWorkMinutes, awayWork: d.awayWork,
       idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, offlineMinutes: d.offlineMinutes, flags: d.flags,
-      unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location,
+      unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location, manual: d.manual, official: d.official,
       claudeMinutes: d.claudeMinutes, officeDayMinutes: d.officeDayMinutes, extension: d.extension })
   }
   res.json({ date, today: today(), people: rows })
@@ -71,11 +113,14 @@ r.get('/month', async (req, res) => {
   for (const p of people) {
     const days = await monthFor(p.id, month)
     for (const d of days) {
-      rows.push({ userId: p.id, name: p.name, date: d.date, login: clock(d.firstIn), logout: clock(d.lastOut),
+      rows.push({ userId: p.id, name: p.name, date: d.date, login: clock(d.official.start), logout: clock(d.official.end),
+        loginBy: d.official.startBy || '', logoutBy: d.official.endBy || '', pcStart: clock(d.firstIn), pcEnd: clock(d.lastOut),
         workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes, awayWorkMinutes: d.awayWorkMinutes, awayWork: d.awayWork,
         idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, offlineMinutes: d.offlineMinutes, checks: d.flagCount,
         unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location,
-        inPlace: placeText(d.location?.in), outPlace: placeText(d.location?.out), inMap: mapLink(d.location?.in), outMap: mapLink(d.location?.out) })
+        inPlace: placeText(d.location?.in), outPlace: placeText(d.location?.out), inMap: mapLink(d.location?.in), outMap: mapLink(d.location?.out),
+        manual: d.manual, phoneIn: clock(d.manual?.in?.at), phoneOut: clock(d.manual?.out?.at), notAtDesk: d.manual?.notAtDeskMinutes || 0,
+        phoneInPlace: placeText(d.manual?.in), phoneInMap: mapLink(d.manual?.in) })
       for (const u of d.unproductive) unprod.push({ name: p.name, date: d.date, label: u.label, minutes: u.minutes, during: u.duringWorkMinutes, how: u.how.join(', ') })
       for (const a of d.awayWork) away.push({ name: p.name, date: d.date, reason: a.reason, minutes: a.minutes })
     }
@@ -101,9 +146,9 @@ r.get('/month', async (req, res) => {
     ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16], ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], ['Unproductive hours', 'unp', 18], ['Avg hours / day', 'avg', 16]],
   totals.map(t => ({ ...t, work: hours(t.workMinutes), desk: hours(t.deskWorkMinutes), awayw: hours(t.awayWorkMinutes),
     idle: hours(t.idleMinutes), brk: hours(t.breakMinutes), off: hours(t.offlineMinutes), unp: hours(t.unproductiveMinutes), avg: hours(t.avgWorkMinutes) })))
-  sheet('Daily', [['Name', 'name', 24], ['Date', 'date', 12], ['Login', 'login', 9], ['Logout', 'logout', 9],
+  sheet('Daily', [['Name', 'name', 24], ['Date', 'date', 12], ['Start', 'login', 9], ['Start from', 'loginBy', 11], ['End', 'logout', 9], ['End from', 'logoutBy', 10], ['Phone check-in', 'phoneIn', 15], ['PC start', 'pcStart', 10], ['PC last activity', 'pcEnd', 16], ['Phone check-out', 'phoneOut', 16], ['Checked in, not at desk (min)', 'notAtDesk', 27],
     ['Working hours (total)', 'work', 20], ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16],
-    ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], ['Unproductive hours', 'unp', 18], ['Check-in place', 'inPlace', 26], ['Check-in map', 'inMap', 18], ['Check-out place', 'outPlace', 26], ['Check-out map', 'outMap', 18], ['Checks to review', 'checks', 16]],
+    ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], ['Unproductive hours', 'unp', 18], ['Check-in place', 'inPlace', 26], ['Check-in map', 'inMap', 18], ['Check-out place', 'outPlace', 26], ['Check-out map', 'outMap', 18], ['Phone check-in place', 'phoneInPlace', 26], ['Phone check-in map', 'phoneInMap', 20], ['Checks to review', 'checks', 16]],
   rows.map(d => ({ ...d, work: hours(d.workMinutes), desk: hours(d.deskWorkMinutes), awayw: hours(d.awayWorkMinutes),
     idle: hours(d.idleMinutes), brk: hours(d.breakMinutes), off: hours(d.offlineMinutes), unp: hours(d.unproductiveMinutes) })))
   // One row per away-work reason per day (Meeting, Client call, ...), so it can be filtered and summed.

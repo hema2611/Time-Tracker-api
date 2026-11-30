@@ -6,8 +6,8 @@ import { query } from './db.js'
 const { tzOffsetMinutes, minBreakMinutes, gapMinutes, lateMinutes } = config.attendance
 const unproductiveLimitMinutes = config.attendance.unproductiveLimitMinutes
 // Office hours (9 AM – 6 PM, 9 hours) and how long the agent may be silent in them before it is flagged.
-const officeStartHour = +(process.env.OFFICE_START_HOUR || 9)
-const officeEndHour = +(process.env.OFFICE_END_HOUR || 18)
+export const officeStartHour = +(process.env.OFFICE_START_HOUR || 9)
+export const officeEndHour = +(process.env.OFFICE_END_HOUR || 18)
 const silentMinutes = +(process.env.AGENT_SILENT_MINUTES || 15)
 const MIN = 60 * 1000
 const toMs = s => Date.parse(s.replace(' ', 'T') + 'Z') // DB times are UTC
@@ -166,8 +166,12 @@ export async function dayFor(userId, date) {
   const [start, end] = dayBounds(date)
   const events = await eventsBetween(userId, start, end)
   const day = buildDay(events, { dayEnd: end })
-  day.location = locationOf(events, day, await officeNetworks())
+  const offices = await officeNetworks()
+  day.location = locationOf(events, day, offices)
+  day.manual = manualSummary((await manualBetween(userId, start, end))[date], day, offices, end)
   day.flags = await dayFlags(userId, events, day, start, end)
+  if (day.manual?.flags) day.flags.push(...day.manual.flags)
+  day.official = officialTimes(day)
   Object.assign(day, agentDetails(events, day))
   return day
 }
@@ -200,7 +204,7 @@ export async function officeNetworks() {
   return officeCache.list
 }
 const normIp = ip => String(ip || '').replace(/^::ffff:/, '')
-function placeOf(ip, wifi, offices) {
+export function placeOf(ip, wifi, offices) {
   const o = offices.find(n => (n.kind === 'ip' && normIp(ip) === n.value) || (n.kind === 'wifi' && wifi && wifi.toLowerCase() === n.value.toLowerCase()))
   if (o) return { place: 'Office', label: o.label }
   return { place: offices.length ? 'Remote' : null, label: null } // without an office list there is nothing to compare with
@@ -310,7 +314,7 @@ async function dayFlags(userId, events, day, start, end) {
   // Real work: long hours but nothing done in the tracker and (when known) no Claude activity.
   if (day.workMinutes >= 240) {
     const [{ n }] = await query(
-      `SELECT COUNT(*) AS n FROM audit_log WHERE user_id = ? AND action NOT IN ('login', 'login_failed')
+      `SELECT COUNT(*) AS n FROM audit_log WHERE user_id = ? AND action NOT IN ('login', 'login_failed', 'manual_check_in', 'manual_check_out')
          AND CONVERT_TZ(created_at, 'SYSTEM', '+00:00') >= ? AND CONVERT_TZ(created_at, 'SYSTEM', '+00:00') < ?`,
       [userId, dbTime(start), dbTime(end)])
     if (!n && (!hasSignals || !aiBeats)) {
@@ -329,9 +333,74 @@ export async function monthFor(userId, month) {
   const byDay = {}
   for (const e of await eventsBetween(userId, start, end)) (byDay[officeDate(e.at)] ||= []).push(e)
   const offices = await officeNetworks()
-  return Object.keys(byDay).sort().map(date => {
-    const day = buildDay(byDay[date], { dayEnd: dayBounds(date)[1] })
-    day.location = locationOf(byDay[date], day, offices)
-    return { date, ...day, flagCount: patternFlags(byDay[date], day).flags.length } // quick checks only (no extra queries)
+  const manual = await manualBetween(userId, start, end)
+  // A day with only a phone check-in (PC never on) is still a day to report.
+  const dates = [...new Set([...Object.keys(byDay), ...Object.keys(manual)])].sort()
+  return dates.map(date => {
+    const evs = byDay[date] || []
+    const day = buildDay(evs, { dayEnd: dayBounds(date)[1] })
+    day.location = locationOf(evs, day, offices)
+    day.manual = manualSummary(manual[date], day, offices, dayBounds(date)[1])
+    const flagCount = patternFlags(evs, day).flags.length + (day.manual?.flags.length || 0) // quick checks only (no extra queries)
+    return { date, ...day, official: officialTimes(day), flagCount }
   })
+}
+
+// ---- Manual check-in / check-out (web, usually a phone) ----
+// Kept apart from the agent: it never changes work/idle/break. The time between the phone check-in and the
+// first PC activity is "Checked in, not at desk" (and the same after the PC's last activity until check-out).
+const { checkinGapFlagMinutes } = config.attendance
+export async function manualBetween(userId, start, end) {
+  const rows = await query(
+    `SELECT office_date, kind, occurred_at, ip, lat, lon, acc FROM manual_checkins
+      WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ?`, [userId, dbTime(start), dbTime(end)])
+  const byDay = {}
+  for (const r of rows) {
+    const date = String(r.office_date).slice(0, 10)
+    ;(byDay[date] ||= {})[r.kind] = { at: toMs(r.occurred_at), ip: r.ip,
+      ...(r.lat !== null ? { lat: +r.lat, lon: +r.lon, acc: r.acc } : {}) }
+  }
+  return byDay
+}
+export function manualSummary(m, day, offices, dayEnd, now = Date.now()) {
+  if (!m) return null
+  const point = p => p && { at: iso(p.at), ip: normIp(p.ip) || null, ...(p.lat !== undefined ? { lat: p.lat, lon: p.lon, acc: p.acc } : {}), ...placeOf(p.ip, null, offices) }
+  const deskIn = day.firstIn ? Date.parse(day.firstIn) : null
+  const deskOut = day.lastOut && !day.stillWorking ? Date.parse(day.lastOut) : null
+  // Before the desk: check-in → first PC activity (or → now / check-out / day end if the PC never came on).
+  let beforeDesk = 0
+  if (m.in) {
+    const until = deskIn ?? Math.min(m.out?.at ?? Infinity, now, dayEnd)
+    beforeDesk = Math.max(0, Math.round((until - m.in.at) / MIN))
+  }
+  const afterDesk = m.out && deskOut ? Math.max(0, Math.round((m.out.at - deskOut) / MIN)) : 0
+  const clock = ms => new Date(ms + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
+  const flags = []
+  if (m.in && !deskIn && beforeDesk >= checkinGapFlagMinutes) {
+    flags.push({ code: 'checkin_no_pc', text: `Checked in on the phone at ${clock(m.in.at)}, but the PC has not been used since (${beforeDesk} min).` })
+  } else if (m.in && beforeDesk >= checkinGapFlagMinutes) {
+    flags.push({ code: 'checkin_gap', text: `Checked in on the phone at ${clock(m.in.at)}, PC started at ${clock(deskIn)}: ${beforeDesk} min checked in, not at desk.` })
+  }
+  // The PC kept working after the phone check-out (laptop left on, worked on, or used by someone else).
+  const lastPc = day.lastOut ? Date.parse(day.lastOut) : null
+  const pcAfterOut = m.out && lastPc ? Math.round((lastPc - m.out.at) / MIN) : 0
+  if (pcAfterOut >= checkinGapFlagMinutes) {
+    flags.push({ code: 'pc_after_checkout', text: `Checked out on the phone at ${clock(m.out.at)}, but the PC was active until ${clock(lastPc)} (${pcAfterOut} min later).` })
+  }
+  return { in: point(m.in), out: point(m.out), beforeDeskMinutes: beforeDesk, afterDeskMinutes: afterDesk,
+    notAtDeskMinutes: beforeDesk + afterDesk, pcAfterCheckoutMinutes: Math.max(0, pcAfterOut), pcStarted: !!deskIn, flags }
+}
+
+// Official start / end of a day: the earliest of phone check-in and PC start, the latest of phone check-out and PC's
+// last activity. Working hours never come from these: only from the PC.
+export function officialTimes(day) {
+  const m = day.manual
+  const starts = [m?.in?.at, day.firstIn].filter(Boolean).map(Date.parse)
+  const ends = [m?.out?.at, day.stillWorking ? null : day.lastOut].filter(Boolean).map(Date.parse)
+  return {
+    start: starts.length ? iso(Math.min(...starts)) : null,
+    startBy: !starts.length ? null : m?.in && Date.parse(m.in.at) === Math.min(...starts) ? 'phone' : 'pc',
+    end: ends.length ? iso(Math.max(...ends)) : null,
+    endBy: !ends.length ? null : m?.out && Date.parse(m.out.at) === Math.max(...ends) ? 'phone' : 'pc',
+  }
 }
