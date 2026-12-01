@@ -15,7 +15,6 @@ import { requirePerm } from '../middleware/permissions.js'
 import { setPin, mailPin } from '../pin.js'
 
 const r = Router()
-r.use(requireAuth, requireRole('admin'))
 
 // Slim, non-sensitive list for any signed-in user: the holiday calendar (birthdays, anniversaries)
 // and the event participant picker need it even without access to the Employee master.
@@ -30,6 +29,9 @@ r.get('/directory', async (req, res) => {
   )
   res.json({ employees: rows })
 })
+
+// Everything below is the Employee master itself: admin only.
+r.use(requireAuth, requireRole('admin'))
 
 fs.mkdirSync(config.uploadDir, { recursive: true })
 

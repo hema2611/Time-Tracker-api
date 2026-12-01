@@ -54,11 +54,13 @@ const claim = z.object({
 })
 
 const STATUSES = ['unpaid', 'pending', 'hold', 'paid', 'cancelled']
-const isEditor = req => !!req.perms?.modules?.reimbursements?.edit
+// Only admins see other people's data (owner's rule, 2026-12-01).
+const isAdmin = req => req.user?.role === 'admin'
+const isEditor = req => isAdmin(req)
 
 // List. scope=mine (default) or scope=team (needs edit).
-r.get('/', async (req, res, next) => requirePerm('reimbursements', req.query.scope === 'team' ? 'edit' : 'view')(req, res, next), async (req, res) => {
-  const team = req.query.scope === 'team'
+r.get('/', requirePerm('reimbursements', 'view'), async (req, res) => {
+  const team = req.query.scope === 'team' && isAdmin(req)
   const where = ['1=1'], params = []
   if (!team) { where.push('x.user_id = ?'); params.push(req.user.id) }
   if (STATUSES.includes(req.query.status)) { where.push('x.status = ?'); params.push(req.query.status) }
@@ -140,6 +142,7 @@ r.post('/:id/cancel', requirePerm('reimbursements', 'view'), async (req, res) =>
 
 // Payment status (needs edit). Nobody changes their own claim except an admin. A cancelled claim stays cancelled.
 r.post('/:id/status', requirePerm('reimbursements', 'edit'), async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Only an admin can change the payment status.' })
   const b = z.object({ status: z.enum(['unpaid', 'pending', 'hold', 'paid']), note: z.string().trim().max(255).optional() }).parse(req.body)
   const [x] = await query('SELECT id, user_id, status FROM reimbursements WHERE id = ?', [req.params.id])
   if (!x) return res.status(404).json({ error: 'Claim not found.' })

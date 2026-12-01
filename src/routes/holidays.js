@@ -1,10 +1,13 @@
 // Holiday calendar master.
 import { Router } from 'express'
+import { requireAuth } from '../middleware/auth.js'
+import { requirePerm } from '../middleware/permissions.js'
 import { z } from 'zod'
 import { assertNotPast } from '../officeTime.js'
 import { query } from '../db.js'
 
 const r = Router()
+r.use(requireAuth, requirePerm('holiday_calendar'))
 
 const schema = z.object({
   holiday_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date.'),

@@ -13,6 +13,7 @@ import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { officeToday } from '../officeTime.js'
+import { pauseForTicket, resumeAfterTicket } from '../allotTimer.js'
 
 const r = Router()
 
@@ -91,12 +92,14 @@ const editBody = z.object(fields)
 
 // ---------- helpers ----------
 // Without edit access, people only see tickets assigned to them or raised by them.
-const MINE_SQL = '(t.created_by = ? OR EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))'
+// Only admins see other people's data (owner's rule, 2026-12-01).
+const isAdmin = req => req.user?.role === 'admin'
+const MINE_SQL = '(EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))'
 async function getTicket(id, req) {
   const [t] = await query('SELECT * FROM tickets WHERE id = ?', [id])
   if (!t) throw fail(404, 'Ticket not found.')
-  if (req && !perms(req).edit) {
-    const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${MINE_SQL}`, [t.id, req.user.id, req.user.id])
+  if (req && !isAdmin(req)) {
+    const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${MINE_SQL}`, [t.id, req.user.id])
     if (!ok) throw fail(404, 'Ticket not found.')
   }
   return t
@@ -109,6 +112,17 @@ async function isAssignee(ticketId, userId) {
   const [x] = await query('SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = ? AND e.user_id = ?', [ticketId, userId])
   return !!x
 }
+// Stop these people's timers on a ticket (time kept), then resume a project timer the ticket had paused.
+async function stopTimersFor(tx, ticketId, ticketNo, userIds, note) {
+  for (const uid of userIds) {
+    const s = await timerState(tx, ticketId, uid)
+    if (s.state === 'idle') continue
+    await tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND user_id = ? AND ended_at IS NULL', [ticketId, uid])
+    await tx.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [ticketId, uid, note])
+    await resumeAfterTicket(tx, uid, ticketNo, 'stopped')
+  }
+}
+
 async function setAssignees(tx, ticketId, empIds) {
   if (empIds.length) {
     const found = await tx.query(`SELECT id FROM employees WHERE ${inList(empIds)}`, empIds)
@@ -116,6 +130,13 @@ async function setAssignees(tx, ticketId, empIds) {
   }
   await tx.query('DELETE FROM ticket_assignees WHERE ticket_id = ?', [ticketId])
   for (const e of empIds) await tx.query('INSERT INTO ticket_assignees (ticket_id, employee_id) VALUES (?, ?)', [ticketId, e])
+  const removed = await tx.query(
+    `SELECT DISTINCT ev.user_id FROM ticket_time_events ev JOIN users u ON u.id = ev.user_id AND u.role <> 'admin'
+      WHERE ev.ticket_id = ? AND NOT EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = ev.ticket_id AND e.user_id = ev.user_id)`, [ticketId])
+  if (removed.length) {
+    const [t] = await tx.query('SELECT ticket_no FROM tickets WHERE id = ?', [ticketId])
+    await stopTimersFor(tx, ticketId, t?.ticket_no, removed.map(r => r.user_id), 'Stopped automatically: no longer assigned')
+  }
 }
 
 // Timer state for one user on one ticket: running (open segment), paused (last event pause) or idle.
@@ -165,9 +186,9 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   if (q.due === 'nodue') where.push('t.due_date IS NULL')
   if (PRIORITIES.includes(q.priority)) { where.push('t.priority = ?'); params.push(q.priority) }
   if (q.q?.trim()) { where.push('(t.ticket_no LIKE ? OR t.title LIKE ?)'); params.push(`%${q.q.trim()}%`, `%${q.q.trim()}%`) }
-  if (q.mine === '1' || !perms(req).edit) {
-    where.push('(t.created_by = ? OR EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))')
-    params.push(req.user.id, req.user.id)
+  if (q.mine === '1' || !isAdmin(req)) {
+    where.push(MINE_SQL)
+    params.push(req.user.id)
   }
   const base = where.length ? `WHERE ${where.join(' AND ')}` : ''
   const countRows = await query(`SELECT t.status, COUNT(*) AS n FROM tickets t ${base} GROUP BY t.status`, params)
@@ -312,6 +333,7 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
     await tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND ended_at IS NULL', [t.id])
     for (const a of active) {
       await tx.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [t.id, a.user_id, `Stopped automatically: ticket moved to ${LABEL[status]}`])
+      await resumeAfterTicket(tx, a.user_id, t.ticket_no, 'stopped')
     }
     stopped = active.length
   })
@@ -321,7 +343,12 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
 r.delete('/:id', requirePerm('tickets', 'edit'), async (req, res) => {
   const t = await getTicket(req.params.id, req)
   const files = await query("SELECT stored_name FROM ticket_attachments WHERE ticket_id = ? AND kind = 'file'", [t.id])
-  await query('DELETE FROM tickets WHERE id = ?', [t.id])
+  await transaction(async tx => {
+    const users = await tx.query('SELECT DISTINCT user_id FROM ticket_time_events WHERE ticket_id = ?', [t.id])
+    // The ticket and its time logs go; anyone working on it gets their paused project timer back.
+    await tx.query('DELETE FROM tickets WHERE id = ?', [t.id])
+    for (const u of users) await resumeAfterTicket(tx, u.user_id, t.ticket_no, 'deleted')
+  })
   files.forEach(f => fs.rm(path.join(DIR, path.basename(f.stored_name)), { force: true }, () => {}))
   res.json({ ok: true })
 })
@@ -414,6 +441,9 @@ r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
         await tx.query('INSERT INTO ticket_comments (ticket_id, user_id, body, source) VALUES (?, ?, ?, "time_note")', [t.id, req.user.id, b.note])
       }
     }
+    // Work allotment project timer follows the ticket: paused while a ticket runs, resumed after.
+    if (b.action === 'start' || b.action === 'resume') await pauseForTicket(tx, req.user.id, t.ticket_no)
+    else await resumeAfterTicket(tx, req.user.id, t.ticket_no, b.action === 'pause' ? 'paused' : 'stopped')
     return timerState(tx, t.id, req.user.id)
   })
   res.json(out)

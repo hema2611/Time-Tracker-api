@@ -63,7 +63,8 @@ export const requirePerm = (moduleKey, action) => async (req, res, next) => {
   if (!req.user) return res.status(401).json({ error: 'Please sign in.' })
   req.perms ||= await permissionsFor(req.user)
   const acts = [].concat(action || ACTION_FOR[req.method] || 'edit')
-  if (acts.some(a => req.perms.modules[moduleKey]?.[a])) return next()
+  // moduleKey may also be a list: access to any one of them is enough.
+  if ([].concat(moduleKey).some(k => acts.some(a => req.perms.modules[k]?.[a]))) return next()
   res.status(403).json({ error: 'You do not have permission to do this.' })
 }
 

@@ -170,8 +170,10 @@ r.post('/preview', requirePerm('leave', 'create'), async (req, res) => {
 })
 
 // List. scope=mine (default) or scope=team (needs edit). Optional year / type / status filters.
-r.get('/', async (req, res, next) => (req.query.scope === 'team' ? requirePerm('leave', 'edit') : requirePerm('leave', 'view'))(req, res, next), async (req, res) => {
-  const team = req.query.scope === 'team'
+// Only admins see other people's data (owner's rule, 2026-12-01).
+const isAdmin = req => req.user?.role === 'admin'
+r.get('/', requirePerm('leave', 'view'), async (req, res) => {
+  const team = req.query.scope === 'team' && isAdmin(req)
   const year = Number(req.query.year) || new Date().getFullYear()
   const where = ['YEAR(l.from_date) = ?']
   const params = [year]
@@ -268,7 +270,7 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
 r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
   const note = z.object({ note: z.string().trim().max(255).optional() }).parse(req.body || {}).note || null
   const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
-  const editor = !!req.perms.modules.leave?.edit
+  const editor = isAdmin(req)
   const own = x && x.user_id === req.user.id
   if (!x || (!own && !editor)) return res.status(404).json({ error: 'Request not found.' })
   if (own && req.user.role !== 'admin') {
@@ -284,6 +286,7 @@ r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
 
 // Approve or reject (needs edit). Nobody decides their own request except an admin.
 r.post('/:id/decision', requirePerm('leave', 'edit'), async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Only an admin can approve or decline requests.' })
   const b = z.object({ status: z.enum(['approved', 'rejected']), note: z.string().trim().max(255).optional() }).parse(req.body)
   const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
   if (!x) return res.status(404).json({ error: 'Request not found.' })
