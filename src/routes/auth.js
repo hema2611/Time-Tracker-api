@@ -12,29 +12,20 @@ const r = Router()
 const db = { query }
 export const passwordRule = z.string().min(10, 'Password must be at least 10 characters.').max(100)
 
-const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
-  message: { error: 'Too many sign-in attempts. Try again in 15 minutes.' } })
+// Sign-in is by 4-digit PIN alone (owner's choice): each PIN belongs to one employee, and the PIN
+// decides who signs in. No wrong-PIN limit (owner's choice, 2026-12-01).
 
-// Sign-in is email + 4-digit PIN. A PIN has only 10,000 values, so each account
-// also locks for 15 minutes after 5 wrong PINs (on top of the per-address limit).
-const fails = new Map() // email -> { n, until }
-const LOCK_AFTER = 5, LOCK_MS = 15 * 60 * 1000
-
-r.post('/login', loginLimit, async (req, res) => {
-  const { email, password } = z.object({ email: z.string().trim().toLowerCase(), password: z.string() }).parse(req.body)
+r.post('/login', async (req, res) => {
+  const { password } = z.object({ password: z.string() }).parse(req.body)
   if (!isPin(password)) return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
-  const f = fails.get(email)
-  if (f?.until > Date.now()) return res.status(429).json({ error: 'Too many wrong PINs. Try again in 15 minutes, or use Forgot PIN.' })
-  const [user] = await query('SELECT * FROM users WHERE email = ?', [email])
-  // Same message for every failure, so nobody can find out which emails exist.
-  const ok = user?.password_hash && user.status === 'active' && await bcrypt.compare(password, user.password_hash)
+  const [user] = await query(
+    `SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin = ? AND u.status = 'active' AND u.role <> 'client'`, [password])
+  // The readable copy finds the person; the hashed one must agree.
+  const ok = user?.password_hash && await bcrypt.compare(password, user.password_hash)
   if (!ok) {
-    const n = (f && !f.until ? f.n : 0) + 1
-    fails.set(email, { n, until: n >= LOCK_AFTER ? Date.now() + LOCK_MS : 0 })
-    await audit(db, req, 'login_failed', 'user', user?.id ?? null, { email })
-    return res.status(401).json({ error: 'Email or PIN is wrong.' })
+    await audit(db, req, 'login_failed', 'user', null, {})
+    return res.status(401).json({ error: 'That PIN is not right.' })
   }
-  fails.delete(email)
   await query('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id])
   req.user = user
   await audit(db, req, 'login', 'user', user.id)

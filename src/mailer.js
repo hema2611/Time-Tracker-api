@@ -17,8 +17,8 @@ const smtp = process.env.SMTP_HOST
 
 export const mailReady = () => !!smtp
 
-export async function sendMail({ to, subject, text, html }) {
-  if (smtp) return smtp.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject, text, html })
+export async function sendMail({ to, subject, text, html, attachments }) {
+  if (smtp) return smtp.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject, text, html, attachments })
   if (config.env === 'production') throw new Error('Email is not set up (SMTP_HOST missing).')
   console.log(`\n[mail — not sent, SMTP not set up] To: ${to}\nSubject: ${subject}\n${text}\n`)
 }

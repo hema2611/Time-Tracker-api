@@ -111,6 +111,13 @@ const fail = (status, message) => Object.assign(new Error(message), { status })
 // Creates, links or updates the login that belongs to this employee.
 // Returns a temporary password only when a new login was made.
 async function syncLogin(db, req, empId, body) {
+  // The form no longer asks for an access role: an email alone gives a regular login
+  // (an existing employee keeps the access role they already have).
+  if (body.email && !body.access_role) {
+    const [cur] = await db.query('SELECT access_role FROM employees WHERE id = ?', [empId])
+    body.access_role = cur?.access_role || 'developer'
+    await db.query('UPDATE employees SET access_role = ? WHERE id = ?', [body.access_role, empId])
+  }
   if (!!body.email !== !!body.access_role) throw fail(400, 'For a login, give both an email and an access role (or neither).')
   const [emp] = await db.query('SELECT user_id FROM employees WHERE id = ?', [empId])
   if (!body.email) {
@@ -136,7 +143,12 @@ async function syncLogin(db, req, empId, body) {
     await db.query('UPDATE users SET name = ?, email = ?, role = ?, status = ? WHERE id = ?', [body.name, body.email, body.access_role, status, userId])
     await db.query('UPDATE employees SET user_id = ? WHERE id = ?', [userId, empId])
     await audit(db, req, 'login_updated', 'user', userId, { employee: empId, role: body.access_role, status })
-    return null
+    // Editing never changes an existing PIN. Only a login that has no PIN yet gets one (and the email).
+    const [has] = await db.query('SELECT login_pin FROM employees WHERE id = ?', [empId])
+    if (has?.login_pin) return null
+    const pin = await setPin(db, userId)
+    if (status === 'active') await mailPin({ name: body.name, email: body.email }, pin)
+    return pin
   }
   // New login: a 4-digit PIN, emailed to the employee (and shown once to the admin).
   const { insertId } = await db.query(
@@ -189,15 +201,7 @@ r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
   }
 })
 
-// New 4-digit PIN for the employee's login, emailed to them.
-r.post('/:id/reset-password', requirePerm('employees', 'edit'), async (req, res) => {
-  const [emp] = await query('SELECT e.user_id, u.name, u.email FROM employees e LEFT JOIN users u ON u.id = e.user_id WHERE e.id = ?', [req.params.id])
-  if (!emp?.user_id) return res.status(400).json({ error: 'This employee has no login yet. Add an email and access role first.' })
-  const pin = await setPin({ query }, emp.user_id)
-  await audit({ query }, req, 'password_reset', 'user', emp.user_id, { employee: +req.params.id })
-  const mailed = await mailPin(emp, pin)
-  res.json({ tempPassword: pin, mailed })
-})
+// No admin "new PIN": a PIN changes only through Forgot PIN on the sign-in page (owner's rule, 2026-12-01).
 
 // Deleting an employee closes their login (kept for attendance history), then removes the record.
 r.delete('/:id', requirePerm('employees', 'edit'), async (req, res) => {
