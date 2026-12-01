@@ -12,6 +12,7 @@ import { query, transaction, audit } from '../db.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import config from '../config.js'
 import { requirePerm } from '../middleware/permissions.js'
+import { setPin, mailPin } from '../pin.js'
 
 const r = Router()
 r.use(requireAuth, requireRole('admin'))
@@ -105,7 +106,6 @@ r.get('/:id', requirePerm('employees', 'view'), async (req, res) => {
 
 // Working statuses keep the login open; resigned / terminated / inactive close it.
 const loginOpen = status => status === 'active' || status === 'notice_period'
-const tempPassword = () => crypto.randomBytes(9).toString('base64url') // 12 characters, shown once
 const fail = (status, message) => Object.assign(new Error(message), { status })
 
 // Creates, links or updates the login that belongs to this employee.
@@ -138,13 +138,15 @@ async function syncLogin(db, req, empId, body) {
     await audit(db, req, 'login_updated', 'user', userId, { employee: empId, role: body.access_role, status })
     return null
   }
-  const pass = tempPassword()
+  // New login: a 4-digit PIN, emailed to the employee (and shown once to the admin).
   const { insertId } = await db.query(
-    'INSERT INTO users (name, email, password_hash, role, status, must_change_password, created_by) VALUES (?, ?, ?, ?, ?, 1, ?)',
-    [body.name, body.email, await bcrypt.hash(pass, 12), body.access_role, status, req.user.id])
+    'INSERT INTO users (name, email, password_hash, role, status, must_change_password, created_by) VALUES (?, ?, ?, ?, ?, 0, ?)',
+    [body.name, body.email, await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 10), body.access_role, status, req.user.id])
   await db.query('UPDATE employees SET user_id = ? WHERE id = ?', [insertId, empId])
+  const pin = await setPin(db, insertId)
   await audit(db, req, 'login_created', 'user', insertId, { employee: empId, role: body.access_role })
-  return pass
+  if (status === 'active') await mailPin({ name: body.name, email: body.email }, pin)
+  return pin
 }
 
 const dupMessage = e => e.code !== 'ER_DUP_ENTRY' ? null
@@ -187,14 +189,14 @@ r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
   }
 })
 
-// New temporary password for the employee's login; they must change it at the next sign-in.
+// New 4-digit PIN for the employee's login, emailed to them.
 r.post('/:id/reset-password', requirePerm('employees', 'edit'), async (req, res) => {
-  const [emp] = await query('SELECT user_id FROM employees WHERE id = ?', [req.params.id])
+  const [emp] = await query('SELECT e.user_id, u.name, u.email FROM employees e LEFT JOIN users u ON u.id = e.user_id WHERE e.id = ?', [req.params.id])
   if (!emp?.user_id) return res.status(400).json({ error: 'This employee has no login yet. Add an email and access role first.' })
-  const pass = tempPassword()
-  await query('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?', [await bcrypt.hash(pass, 12), emp.user_id])
+  const pin = await setPin({ query }, emp.user_id)
   await audit({ query }, req, 'password_reset', 'user', emp.user_id, { employee: +req.params.id })
-  res.json({ tempPassword: pass })
+  const mailed = await mailPin(emp, pin)
+  res.json({ tempPassword: pin, mailed })
 })
 
 // Deleting an employee closes their login (kept for attendance history), then removes the record.

@@ -10,8 +10,11 @@ import config from '../config.js'
 
 const r = Router()
 
-// Leave days allowed per calendar year (pending + approved count against it).
-export const LEAVE_DAYS_PER_YEAR = Number(process.env.LEAVE_DAYS_PER_YEAR) || 15
+// Leave allowance per calendar year comes from the active leave types (pending + approved count against it).
+async function leaveTypes(db, all = false) {
+  return db.query(`SELECT id, name, days_per_year, status FROM leave_types ${all ? '' : "WHERE status = 'active'"} ORDER BY name`)
+}
+const totalQuota = types => types.filter(t => t.status === 'active').reduce((n, t) => n + Number(t.days_per_year), 0)
 const COUNTED = "('pending','approved')"
 const MAX_SPAN_DAYS = 62
 
@@ -49,15 +52,28 @@ async function workingDays(db, from, to) {
 }
 
 // Leave days already used (pending + approved) in a year.
-async function usedDays(db, userId, year) {
+async function usedDays(db, userId, year, typeId) {
   const [row] = await db.query(
     `SELECT COALESCE(SUM(days), 0) AS used FROM leave_requests
-      WHERE user_id = ? AND type = 'leave' AND status IN ${COUNTED} AND YEAR(from_date) = ?`, [userId, year])
+      WHERE user_id = ? AND type = 'leave' AND status IN ${COUNTED} AND YEAR(from_date) = ? AND leave_type_id = ?`, [userId, year, typeId])
   return Number(row.used)
 }
 
+// Per-type balance for one person and year.
+async function balances(db, userId, year) {
+  const types = await leaveTypes(db)
+  const rows = await db.query(
+    `SELECT leave_type_id, status, COALESCE(SUM(days), 0) AS d FROM leave_requests
+      WHERE user_id = ? AND type = 'leave' AND status IN ${COUNTED} AND YEAR(from_date) = ? GROUP BY leave_type_id, status`, [userId, year])
+  return types.map(t => {
+    const approved = Number(rows.find(r => r.leave_type_id === t.id && r.status === 'approved')?.d || 0)
+    const pending = Number(rows.find(r => r.leave_type_id === t.id && r.status === 'pending')?.d || 0)
+    return { id: t.id, name: t.name, quota: Number(t.days_per_year), approved, pending, used: approved + pending, remaining: Number(t.days_per_year) - approved - pending }
+  })
+}
+
 // Checks a leave request and returns its working-day count and the balance it leaves.
-async function checkLeave(db, userId, from, to) {
+async function checkLeave(db, userId, from, to, typeId) {
   if (from < officeNow().date) throw fail(400, 'Leave cannot start in the past. Pick today or a later date.')
   if (to < from) throw fail(400, 'The "to" date must be the same as or after the "from" date.')
   if (from.slice(0, 4) !== to.slice(0, 4)) throw fail(400, 'A leave cannot cross into the next year. Apply for each year separately.')
@@ -66,9 +82,12 @@ async function checkLeave(db, userId, from, to) {
   const wd = await workingDays(db, from, to)
   if (wd.days === 0) throw fail(400, 'Those dates are all weekends or holidays, so no leave is needed.')
   const year = Number(from.slice(0, 4))
-  const used = await usedDays(db, userId, year)
-  const remaining = LEAVE_DAYS_PER_YEAR - used
-  return { ...wd, year, quota: LEAVE_DAYS_PER_YEAR, used, remaining, remainingAfter: remaining - wd.days }
+  const [lt] = await db.query("SELECT id, name, days_per_year FROM leave_types WHERE id = ? AND status = 'active'", [typeId || 0])
+  if (!lt) throw fail(400, 'Pick a leave type.')
+  const used = await usedDays(db, userId, year, lt.id)
+  const quota = Number(lt.days_per_year)
+  const remaining = quota - used
+  return { ...wd, year, leave_type: lt.name, quota, used, remaining, remainingAfter: remaining - wd.days }
 }
 
 async function assertNoOverlap(db, userId, from, to, start, end) {
@@ -90,6 +109,38 @@ async function assertNoOverlap(db, userId, from, to, start, end) {
 
 const db = { query }
 
+// ---------- Leave types (configuration) ----------
+// Everyone can read the active types; edit access (or admin) manages them.
+r.get('/types', requirePerm('leave', 'view'), async (req, res) => {
+  const types = await leaveTypes(db, req.query.all === '1')
+  res.json({ types, total: totalQuota(types) })
+})
+const typeBody = z.object({
+  name: z.string().trim().min(1, 'Leave type name is required.').max(80),
+  days_per_year: z.coerce.number({ invalid_type_error: 'Enter the number of days.' }).int('Use a whole number of days.').min(0, 'Days cannot be negative.').max(366, 'At most 366 days.'),
+  status: z.enum(['active', 'inactive']).default('active'),
+})
+const dupName = e => { if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'A leave type with that name already exists.'); throw e }
+r.post('/types', requirePerm('leave', 'edit'), async (req, res) => {
+  const b = typeBody.parse(req.body)
+  const { insertId } = await query('INSERT INTO leave_types (name, days_per_year, status) VALUES (?, ?, ?)', [b.name, b.days_per_year, b.status]).catch(dupName)
+  res.status(201).json({ id: insertId })
+})
+r.put('/types/:id', requirePerm('leave', 'edit'), async (req, res) => {
+  const b = typeBody.parse(req.body)
+  const { affectedRows } = await query('UPDATE leave_types SET name = ?, days_per_year = ?, status = ? WHERE id = ?', [b.name, b.days_per_year, b.status, req.params.id]).catch(dupName)
+  if (!affectedRows) throw fail(404, 'Leave type not found.')
+  res.json({ ok: true })
+})
+// A type already used in a request can only be made inactive, not deleted.
+r.delete('/types/:id', requirePerm('leave', 'edit'), async (req, res) => {
+  const [used] = await query('SELECT COUNT(*) AS n FROM leave_requests WHERE leave_type_id = ?', [req.params.id])
+  if (Number(used.n)) throw fail(409, 'This leave type is already used in leave requests. Make it inactive instead.')
+  const { affectedRows } = await query('DELETE FROM leave_types WHERE id = ?', [req.params.id])
+  if (!affectedRows) throw fail(404, 'Leave type not found.')
+  res.json({ ok: true })
+})
+
 // Balance for the signed-in user.
 r.get('/summary', requirePerm('leave', 'view'), async (req, res) => {
   const year = Number(req.query.year) || new Date().getFullYear()
@@ -103,17 +154,19 @@ r.get('/summary', requirePerm('leave', 'view'), async (req, res) => {
     `SELECT COUNT(*) AS n, COALESCE(SUM(minutes), 0) AS minutes FROM leave_requests
       WHERE user_id = ? AND type = 'permission' AND status IN ${COUNTED} AND DATE_FORMAT(from_date, '%Y-%m') = ?`, [req.user.id, ym])
   const approved = Number(row.approved), pending = Number(row.pending)
+  const byType = await balances(db, req.user.id, year)
+  const quota = byType.reduce((n, t) => n + t.quota, 0)
   res.json({
-    year, quota: LEAVE_DAYS_PER_YEAR, approved, pending, used: approved + pending,
-    remaining: LEAVE_DAYS_PER_YEAR - approved - pending,
+    year, quota, approved, pending, used: approved + pending,
+    remaining: quota - approved - pending, types: byType,
     permissionsThisMonth: Number(perm.n), permissionMinutesThisMonth: Number(perm.minutes),
   })
 })
 
 // Live preview for the apply-leave form: working days and the balance afterwards.
 r.post('/preview', requirePerm('leave', 'create'), async (req, res) => {
-  const b = z.object({ from_date: ymd, to_date: ymd }).parse(req.body)
-  res.json(await checkLeave(db, req.user.id, b.from_date, b.to_date))
+  const b = z.object({ from_date: ymd, to_date: ymd, leave_type_id: z.coerce.number().int().positive({ message: 'Pick a leave type.' }) }).parse(req.body)
+  res.json(await checkLeave(db, req.user.id, b.from_date, b.to_date, b.leave_type_id))
 })
 
 // List. scope=mine (default) or scope=team (needs edit). Optional year / type / status filters.
@@ -127,8 +180,9 @@ r.get('/', async (req, res, next) => (req.query.scope === 'team' ? requirePerm('
   if (['pending', 'approved', 'rejected', 'cancelled'].includes(req.query.status)) { where.push('l.status = ?'); params.push(req.query.status) }
 
   const rows = await query(
-    `SELECT l.*, u.name AS user_name, u.email AS user_email, e.photo, e.emp_no, d.name AS decided_by_name
+    `SELECT l.*, u.name AS user_name, u.email AS user_email, e.photo, e.emp_no, d.name AS decided_by_name, lt.name AS leave_type_name
        FROM leave_requests l
+       LEFT JOIN leave_types lt ON lt.id = l.leave_type_id
        JOIN users u ON u.id = l.user_id
        LEFT JOIN employees e ON e.user_id = l.user_id
        LEFT JOIN users d ON d.id = l.decided_by
@@ -137,30 +191,33 @@ r.get('/', async (req, res, next) => (req.query.scope === 'team' ? requirePerm('
 
   // Balance left after each counted leave, in date order, per person.
   const counted = await query(
-    `SELECT id, user_id, days FROM leave_requests
+    `SELECT id, user_id, leave_type_id, days FROM leave_requests
       WHERE type = 'leave' AND status IN ${COUNTED} AND YEAR(from_date) = ? ${team ? '' : 'AND user_id = ?'}
-      ORDER BY user_id, from_date, id`, team ? [year] : [year, req.user.id])
+      ORDER BY user_id, leave_type_id, from_date, id`, team ? [year] : [year, req.user.id])
+  const typeQuota = new Map((await leaveTypes(db, true)).map(t => [t.id, Number(t.days_per_year)]))
   const after = new Map()
   const running = new Map()
   for (const c of counted) {
-    const used = (running.get(c.user_id) || 0) + Number(c.days)
-    running.set(c.user_id, used)
-    after.set(c.id, LEAVE_DAYS_PER_YEAR - used)
+    const k = `${c.user_id}:${c.leave_type_id}`
+    const used = (running.get(k) || 0) + Number(c.days)
+    running.set(k, used)
+    after.set(c.id, { left: (typeQuota.get(c.leave_type_id) || 0) - used, of: typeQuota.get(c.leave_type_id) || 0 })
   }
 
   res.json({
-    year, quota: LEAVE_DAYS_PER_YEAR,
+    year, quota: totalQuota(await leaveTypes(db)),
     requests: rows.map(x => ({
       ...x,
       start_time: x.start_time ? String(x.start_time).slice(0, 5) : null,
       end_time: x.end_time ? String(x.end_time).slice(0, 5) : null,
-      balance_after: after.has(x.id) ? after.get(x.id) : null,
+      balance_after: after.has(x.id) ? after.get(x.id).left : null,
+      balance_of: after.has(x.id) ? after.get(x.id).of : null,
       mine: x.user_id === req.user.id,
     })),
   })
 })
 
-const leaveBody = z.object({ type: z.literal('leave'), from_date: ymd, to_date: ymd, subject, reason })
+const leaveBody = z.object({ type: z.literal('leave'), leave_type_id: z.coerce.number().int().positive({ message: 'Pick a leave type.' }), from_date: ymd, to_date: ymd, subject, reason })
 const permissionBody = z.object({ type: z.literal('permission'), date: ymd, start_time: hm, end_time: hm, subject, reason })
   .refine(v => toMin(v.end_time) > toMin(v.start_time), { message: 'The "to" time must be after the "from" time.', path: ['end_time'] })
 const body = z.discriminatedUnion('type', [leaveBody, permissionBody])
@@ -172,16 +229,16 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.user.id])
 
     if (b.type === 'leave') {
-      const c = await checkLeave(tx, req.user.id, b.from_date, b.to_date)
+      const c = await checkLeave(tx, req.user.id, b.from_date, b.to_date, b.leave_type_id)
       if (c.remainingAfter < 0) {
         throw fail(400, c.remaining <= 0
-          ? `You have used all ${c.quota} leave days for ${c.year}.`
-          : `This leave needs ${c.days} working day${c.days > 1 ? 's' : ''}, but you only have ${c.remaining} of ${c.quota} left for ${c.year}.`)
+          ? `You have used all ${c.quota} days of ${c.leave_type} for ${c.year}.`
+          : `This leave needs ${c.days} working day${c.days > 1 ? 's' : ''}, but you only have ${c.remaining} of ${c.quota} ${c.leave_type} days left for ${c.year}.`)
       }
       await assertNoOverlap(tx, req.user.id, b.from_date, b.to_date)
       const { insertId } = await tx.query(
-        `INSERT INTO leave_requests (user_id, type, from_date, to_date, days, subject, reason) VALUES (?, 'leave', ?, ?, ?, ?, ?)`,
-        [req.user.id, b.from_date, b.to_date, c.days, b.subject, b.reason])
+        `INSERT INTO leave_requests (user_id, type, leave_type_id, from_date, to_date, days, subject, reason) VALUES (?, 'leave', ?, ?, ?, ?, ?, ?)`,
+        [req.user.id, b.leave_type_id, b.from_date, b.to_date, c.days, b.subject, b.reason])
       return { id: insertId, days: c.days, remaining: c.remainingAfter, quota: c.quota }
     }
 
