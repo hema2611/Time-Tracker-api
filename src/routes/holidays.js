@@ -18,15 +18,39 @@ const schema = z.object({
     .refine(v => !/^[a-z][a-z0-9+.-]*:/i.test(v) || /^https:\/\//i.test(v), 'An image link must start with https://').nullable()).default(null),
 })
 
-// GET /api/holidays?year=2026
+// Same date every year, built in. Only the icon can be changed (stored in fixed_holiday_icons).
+export const FIXED = [
+  { key: 'new-year', md: '01-01', name: "New Year's Day", icon: 'fireworks' },
+  { key: 'republic-day', md: '01-26', name: 'Republic Day', icon: 'flag-india' },
+  { key: 'womens-day', md: '03-08', name: "International Women's Day", icon: 'woman' },
+  { key: 'tamil-new-year', md: '04-14', name: 'Tamil New Year', icon: 'sheaf-of-rice' },
+  { key: 'labour-day', md: '05-01', name: 'Labour Day', icon: 'hammer-and-wrench' },
+  { key: 'independence-day', md: '08-15', name: 'Independence Day', icon: 'flag-india' },
+  { key: 'gandhi-jayanti', md: '10-02', name: 'Gandhi Jayanti', icon: 'dove' },
+  { key: 'christmas', md: '12-25', name: 'Christmas Day', icon: 'christmas-tree' },
+]
+
+// GET /api/holidays?year=2026 -> the year's holidays, plus the fixed ones (as fixed: true).
 r.get('/', async (req, res) => {
-  const { year } = req.query
-  const rows = await query(
-    `SELECT id, holiday_date, name, icon, status FROM holidays
-      ${year ? 'WHERE YEAR(holiday_date) = ?' : ''} ORDER BY holiday_date`,
-    year ? [year] : [],
-  )
-  res.json({ holidays: rows })
+  const year = Number(req.query.year) || null
+  const [rows, icons] = await Promise.all([
+    query(`SELECT id, holiday_date, name, icon, status FROM holidays ${year ? 'WHERE YEAR(holiday_date) = ?' : ''} ORDER BY holiday_date`, year ? [year] : []),
+    query('SELECT holiday_key, icon FROM fixed_holiday_icons'),
+  ])
+  const iconBy = new Map(icons.map(i => [i.holiday_key, i.icon]))
+  // A holiday the admin already added on the same date wins over the built-in one.
+  const taken = new Set(rows.map(h => String(h.holiday_date).slice(0, 10)))
+  const fixed = year ? FIXED.map(f => ({ id: `fixed:${f.key}`, key: f.key, fixed: true, holiday_date: `${year}-${f.md}`, name: f.name,
+    icon: iconBy.get(f.key) || f.icon, default_icon: f.icon, status: 'active' })).filter(f => !taken.has(f.holiday_date)) : []
+  res.json({ holidays: [...rows, ...fixed].sort((a, b) => String(a.holiday_date).localeCompare(String(b.holiday_date))) })
+})
+
+// Change only the icon of a fixed holiday (applies to every year). Empty icon = back to the default.
+r.put('/fixed/:key', async (req, res) => {
+  if (!FIXED.some(f => f.key === req.params.key)) return res.status(404).json({ error: 'Holiday not found.' })
+  const { icon } = schema.pick({ icon: true }).parse(req.body)
+  await query('INSERT INTO fixed_holiday_icons (holiday_key, icon) VALUES (?, ?) ON DUPLICATE KEY UPDATE icon = VALUES(icon)', [req.params.key, icon])
+  res.json({ ok: true })
 })
 
 // Past holidays are read-only.

@@ -19,7 +19,7 @@ r.post('/login', async (req, res) => {
   const { password } = z.object({ password: z.string() }).parse(req.body)
   if (!isPin(password)) return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
   const [user] = await query(
-    `SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin = ? AND u.status = 'active' AND u.role <> 'client'`, [password])
+    "SELECT * FROM users WHERE login_pin = ? AND status = 'active'", [password])
   // The readable copy finds the person; the hashed one must agree.
   const ok = user?.password_hash && await bcrypt.compare(password, user.password_hash)
   if (!ok) {
@@ -64,7 +64,7 @@ r.post('/forgot', forgotLimit, async (req, res) => {
   // The answer is the same whether or not the email has an account, so nobody can find out which emails exist.
   const done = () => res.json({ ok: true })
   const [user] = await query("SELECT id, name, email, role, status FROM users WHERE email = ?", [email])
-  if (!user || user.status !== 'active' || user.role === 'client') {
+  if (!user || user.status !== 'active') {
     await audit(db, req, 'password_reset_requested_unknown', 'user', user?.id ?? null, { email })
     return done()
   }

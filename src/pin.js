@@ -14,11 +14,12 @@ export async function setPin(db, userId) {
   let pin
   for (let tries = 0; ; tries++) {
     pin = newPin()
-    const [taken] = await db.query('SELECT 1 FROM employees WHERE login_pin = ? AND (user_id IS NULL OR user_id <> ?)', [pin, userId])
+    const [taken] = await db.query('SELECT 1 FROM users WHERE login_pin = ? AND id <> ? UNION SELECT 1 FROM employees WHERE login_pin = ? AND (user_id IS NULL OR user_id <> ?)', [pin, userId, pin, userId])
     if (!taken) break
     if (tries > 200) throw Object.assign(new Error('Could not find a free PIN. Try again.'), { status: 500 })
   }
   await db.query('UPDATE users SET password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP() WHERE id = ?', [await bcrypt.hash(pin, 10), userId])
+  await db.query('UPDATE users SET login_pin = ? WHERE id = ?', [pin, userId])
   await db.query('UPDATE employees SET login_pin = ? WHERE user_id = ?', [pin, userId])
   return pin
 }
@@ -31,11 +32,12 @@ const webUrl = () => (process.env.WEB_URL || 'http://localhost:5180').replace(/\
 
 // Branded, table-based HTML (what Gmail / Outlook render reliably), with a plain-text twin.
 function pinEmail({ name, email, pin, why }) {
-  const forgot = why === 'forgot'
+  const forgot = why === 'forgot', client = why === 'client'
   const when = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' IST'
   const title = forgot ? 'Your PIN has been reset' : `Welcome to ${APP}`
   const intro = forgot
     ? `We received a request to reset the PIN for your ${APP} account. Here is your new 4-digit PIN. Your previous PIN no longer works.`
+    : client ? `${COMPANY} has given you access to ${APP} to raise and follow the tickets for your project. Use the 4-digit PIN below to sign in.`
     : `Your ${APP} account has been created by ${COMPANY}. Use the 4-digit PIN below to sign in.`
   const subject = forgot ? `Your new ${APP} PIN` : `Your ${APP} account is ready`
   const cell = d => `<td style="width:52px;height:60px;border:1px solid #D9CCEB;border-radius:10px;background:#F6F1FC;font:600 28px/60px Segoe UI,Arial,sans-serif;color:#4A2A6E;text-align:center">${d}</td><td style="width:10px"></td>`

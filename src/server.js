@@ -64,7 +64,7 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }))
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
   if (err instanceof ZodError) return res.status(400).json({ error: err.issues[0]?.message || 'Check the details and try again.' })
-  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'The image is too large (max 5 MB).' : 'Upload failed.' })
+  if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'The file is too large (max 2 MB).' : 'Upload failed.' })
   if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message })
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Bad request.' })
   console.error(err)
@@ -76,4 +76,4 @@ ${err.stack || err}
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 
-app.listen(config.port, () => console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`))
+app.listen(config.port, () => { console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`); import('./speech.js').then(m => m.warmUp()) })

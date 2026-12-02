@@ -17,7 +17,7 @@ const TODAY = `DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '${TZ}'))`
 
 const r = Router()
 
-export const TEAMS = { website: 'Website Team', application: 'Application Development' }
+export const TEAMS = { website: 'Website Team', application: 'Application Development', both: 'Website & Application', administration: 'Administration' }
 
 const item = z.object({
   project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }),
@@ -71,7 +71,7 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
   if (TEAMS[req.query.team]) { where.push('a.team = ?'); params.push(req.query.team) }
 
   const allotments = await query(
-    `SELECT a.id, a.team, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name, ${LOCAL('a.created_at')} = ${TODAY} AS is_today
+    `SELECT a.id, a.team, a.self_allotted, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name, ${LOCAL('a.created_at')} = ${TODAY} AS is_today
        FROM work_allotments a LEFT JOIN users u ON u.id = a.created_by
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY a.created_at DESC, a.id DESC`, params)
@@ -150,6 +150,45 @@ r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (team, created_by) VALUES (?, ?)', [b.team, req.user.id])
     await save(tx, insertId, b)
+    return insertId
+  })
+  res.status(201).json({ id })
+})
+
+// ---------- Allot yourself ----------
+// Anyone with Work Allotment view can allot work to themselves for today, on projects assigned to them
+// (Projects → assign employees). The team comes from their role.
+async function myself(req) {
+  const [e] = await query('SELECT e.id, r.team FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ? LIMIT 1', [req.user.id])
+  if (!e) throw fail(400, 'Your login is not linked to an employee record.')
+  return e
+}
+const MY_PROJECTS = `SELECT p.id, p.name, p.client_name FROM project_master p JOIN project_master_members pm ON pm.project_id = p.id
+  WHERE pm.employee_id = ? AND p.status = 'active' ORDER BY p.name`
+
+r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const me = await myself(req)
+  res.json({ team: me.team, team_label: TEAMS[me.team] || null, projects: await query(MY_PROJECTS, [me.id]) })
+})
+
+const selfBody = z.object({
+  items: z.array(z.object({
+    project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }),
+    works: item.shape.works,
+  })).min(1, 'Add at least one project.').max(30),
+})
+r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const b = selfBody.parse(req.body)
+  const me = await myself(req)
+  const allowed = new Set((await query(MY_PROJECTS, [me.id])).map(p => p.id))
+  if (b.items.some(i => !allowed.has(i.project_id))) throw fail(403, 'You can allot yourself only projects assigned to you.')
+  if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice. Put all its works in one block.')
+  const [has] = await query(`SELECT 1 FROM work_allotments a JOIN work_allotment_items i ON i.allotment_id = a.id JOIN work_allotment_members m ON m.item_id = i.id
+    WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY} LIMIT 1`, [me.id])
+  if (has) throw fail(409, 'You already have work allotted for today.')
+  const id = await transaction(async tx => {
+    const { insertId } = await tx.query('INSERT INTO work_allotments (team, created_by, self_allotted) VALUES (?, ?, 1)', [me.team, req.user.id])
+    await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id] })) })
     return insertId
   })
   res.status(201).json({ id })

@@ -19,7 +19,7 @@ const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'reimburseme
 fs.mkdirSync(DIR, { recursive: true })
 
 const MAX_FILES = 10
-const MAX_MB = 10
+const MAX_MB = 2
 const ALLOWED = /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf)$/
 
 const upload = multer({

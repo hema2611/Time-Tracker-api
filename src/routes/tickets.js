@@ -14,14 +14,16 @@ import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { officeToday } from '../officeTime.js'
 import { pauseForTicket, resumeAfterTicket } from '../allotTimer.js'
+import { transcribe } from '../speech.js'
 
 const r = Router()
 
 export const TYPES = ['bug', 'change', 'feature', 'improvement', 'task']
 export const PRIORITIES = ['low', 'medium', 'high', 'critical']
-export const STATUSES = ['open', 'in_progress', 'in_testing', 'completed']
+export const STATUSES = ['open', 'in_progress', 'in_testing', 'completed', 'closed']
 export const REPORTERS = ['client', 'internal_testing', 'internal_team']
-const LABEL = { open: 'Open', in_progress: 'In Progress', in_testing: 'In Testing', completed: 'Completed' }
+const LABEL = { open: 'Open', in_progress: 'In Progress', in_testing: 'In Testing', completed: 'Completed', closed: 'Closed' }
+const DONE = "('completed','closed')"
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
 const perms = req => req.perms.modules.tickets || {}
@@ -30,7 +32,7 @@ const inList = (ids, col = 'id') => `${col} IN (${ids.map(() => '?').join(',')})
 // ---------- attachments ----------
 const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'tickets')
 fs.mkdirSync(DIR, { recursive: true })
-const MAX_FILES = 10, MAX_MB = 15
+const MAX_FILES = 10, MAX_MB = 2
 const ALLOWED = /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|text\/csv)$/
 const upload = multer({
   storage: multer.diskStorage({
@@ -93,13 +95,20 @@ const editBody = z.object(fields)
 // ---------- helpers ----------
 // Without edit access, people only see tickets assigned to them or raised by them.
 // Only admins see other people's data (owner's rule, 2026-12-01).
-const isAdmin = req => req.user?.role === 'admin'
 const MINE_SQL = '(EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))'
+// Clients see every ticket on their own projects (and nothing else).
+const isClient = req => req.user?.role === 'client'
+// ...and only the tickets clients raised (internal ones stay internal).
+const CLIENT_SQL = "(t.source = 'client' AND t.project_id IN (SELECT project_id FROM project_clients WHERE user_id = ?))"
+const isAdmin = req => req.user?.role === 'admin'
+const scopeSql = req => (isClient(req) ? CLIENT_SQL : MINE_SQL)
+const noClient = req => { if (isClient(req)) throw fail(403, 'This is not available for client logins.') }
+const prefixOf = p => p.ticket_prefix || prefixFor(p.name)
 async function getTicket(id, req) {
   const [t] = await query('SELECT * FROM tickets WHERE id = ?', [id])
   if (!t) throw fail(404, 'Ticket not found.')
   if (req && !isAdmin(req)) {
-    const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${MINE_SQL}`, [t.id, req.user.id])
+    const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${scopeSql(req)}`, [t.id, req.user.id])
     if (!ok) throw fail(404, 'Ticket not found.')
   }
   return t
@@ -156,16 +165,30 @@ async function timerState(db, ticketId, userId) {
 // ---------- routes ----------
 
 // Pick lists.
+// Voice to text for the Details field (browsers without built-in speech recognition send a recording).
+const voice = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } })
+r.post('/voice', requirePerm('tickets', ['view', 'create']), (req, res, next) => voice.single('audio')(req, res, err =>
+  next(err ? fail(400, err.code === 'LIMIT_FILE_SIZE' ? 'The recording is too long. Keep it under 2 minutes.' : err.message) : undefined)), async (req, res) => {
+  if (!req.file?.size) throw fail(400, 'No recording received.')
+  try { res.json({ text: await transcribe(req.file.buffer) }) }
+  catch (e) { if (e.status) throw e; console.error('voice', e); throw fail(503, 'Voice typing is not available right now. Please type the details instead.') }
+})
+
 r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
+  if (isClient(req)) {
+    const projects = await query("SELECT p.id, p.name, p.ticket_prefix, p.client_name, p.status FROM project_master p JOIN project_clients pc ON pc.project_id = p.id AND pc.user_id = ? ORDER BY p.name", [req.user.id])
+    return res.json({ client: true, projects: projects.map(p => ({ ...p, prefix: prefixOf(p) })), employees: [], types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS })
+  }
   const [projects, employees] = await Promise.all([
-    query("SELECT id, name, client_name, status FROM project_master ORDER BY status = 'active' DESC, name"),
+    query("SELECT id, name, ticket_prefix, client_name, status FROM project_master ORDER BY status = 'active' DESC, name"),
     query("SELECT e.id, e.name, e.emp_no, e.photo, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') ORDER BY e.name"),
   ])
-  res.json({ projects: projects.map(p => ({ ...p, prefix: prefixFor(p.name) })), employees, types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS })
+  res.json({ projects: projects.map(p => ({ ...p, prefix: prefixOf(p) })), employees, types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS })
 })
 
 // The signed-in user's running / paused timers (shown again after signing back in).
 r.get('/timers/mine', requirePerm('tickets', 'view'), async (req, res) => {
+  if (isClient(req)) return res.json({ timers: [] })
   const rows = await query(
     `SELECT DISTINCT t.id, t.ticket_no, t.title FROM ticket_time_events ev JOIN tickets t ON t.id = ev.ticket_id
       WHERE ev.user_id = ? AND ev.id = (SELECT MAX(id) FROM ticket_time_events WHERE ticket_id = ev.ticket_id AND user_id = ev.user_id AND action <> 'manual')
@@ -182,12 +205,14 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   if (Number(q.project_id)) { where.push('t.project_id = ?'); params.push(Number(q.project_id)) }
   if (TYPES.includes(q.type)) { where.push('t.type = ?'); params.push(q.type) }
   // Due filter: overdue = past its due date and not completed (office today); nodue = no due date set.
-  if (q.due === 'overdue') { where.push("t.due_date < ? AND t.status <> 'completed'"); params.push(officeToday()) }
+  if (q.due === 'overdue') { where.push(`t.due_date < ? AND t.status NOT IN ${DONE}`); params.push(officeToday()) }
   if (q.due === 'nodue') where.push('t.due_date IS NULL')
+  // Raised by: client | internal (admins filter; clients only ever see their own).
+  if (['client', 'internal'].includes(q.source) && !isClient(req)) { where.push('t.source = ?'); params.push(q.source) }
   if (PRIORITIES.includes(q.priority)) { where.push('t.priority = ?'); params.push(q.priority) }
   if (q.q?.trim()) { where.push('(t.ticket_no LIKE ? OR t.title LIKE ?)'); params.push(`%${q.q.trim()}%`, `%${q.q.trim()}%`) }
   if (q.mine === '1' || !isAdmin(req)) {
-    where.push(MINE_SQL)
+    where.push(scopeSql(req))
     params.push(req.user.id)
   }
   const base = where.length ? `WHERE ${where.join(' AND ')}` : ''
@@ -196,9 +221,11 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   for (const c of countRows) counts[c.status] = Number(c.n)
 
   const w2 = [...where], p2 = [...params]
-  if (STATUSES.includes(q.status)) { w2.push('t.status = ?'); p2.push(q.status) }
+  // Clients see In Progress and In Testing as one "In Progress".
+  if (isClient(req) && q.status === 'in_progress') w2.push("t.status IN ('in_progress','in_testing')")
+  else if (STATUSES.includes(q.status)) { w2.push('t.status = ?'); p2.push(q.status) }
   const rows = await query(
-    `SELECT t.id, t.ticket_no, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at, t.created_by,
+    `SELECT t.id, t.ticket_no, t.source, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at, t.created_by,
             p.name AS project_name,
             (SELECT COALESCE(SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END), 0) FROM ticket_time_logs WHERE ticket_id = t.id) AS seconds,
             (SELECT COUNT(*) FROM ticket_comments WHERE ticket_id = t.id) AS comments,
@@ -222,19 +249,29 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
 // Raise a ticket (multipart: fields, files[], links JSON).
 r.post('/', requirePerm('tickets', 'create'), receive, async (req, res) => {
   try {
-    const b = createBody.parse(req.body)
+    const b = createBody.parse(isClient(req)
+      // Clients give project, issue, description, type (and files). The rest is filled in for them.
+      ? { ...req.body, priority: 'medium', reported_by: 'client', reporter_name: req.user.name, due_date: null, assignee_ids: [] }
+      : req.body)
     const out = await transaction(async tx => {
-      const [p] = await tx.query('SELECT id, name FROM project_master WHERE id = ? FOR UPDATE', [b.project_id])
+      const [p] = await tx.query('SELECT id, name, ticket_prefix FROM project_master WHERE id = ? FOR UPDATE', [b.project_id])
       if (!p) throw fail(400, 'That project no longer exists.')
-      const [m] = await tx.query('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM tickets WHERE project_id = ?', [p.id])
+      if (isClient(req)) {
+        const [own] = await tx.query('SELECT 1 FROM project_clients WHERE project_id = ? AND user_id = ?', [p.id, req.user.id])
+        if (!own) throw fail(403, 'You can raise tickets only on your own projects.')
+      }
+      // Client and internal tickets are numbered separately: ABBR-C-1, ABBR-C-2 … / ABBR-IMG-1, ABBR-IMG-2 …
+      const source = isClient(req) ? 'client' : 'internal'
+      const [m] = await tx.query('SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM tickets WHERE project_id = ? AND source = ?', [p.id, source])
       const seq = Number(m.next)
-      let ticketNo = `${prefixFor(p.name)}-${seq}`
+      const mid = source === 'client' ? 'C' : 'IMG'
+      let ticketNo = `${prefixOf(p)}-${mid}-${seq}`
       const [clash] = await tx.query('SELECT id FROM tickets WHERE ticket_no = ?', [ticketNo])
-      if (clash) ticketNo = `${prefixFor(p.name)}${p.id}-${seq}` // two projects with the same initials
+      if (clash) ticketNo = `${prefixOf(p)}${p.id}-${mid}-${seq}` // two projects with the same initials
       const { insertId } = await tx.query(
-        `INSERT INTO tickets (project_id, seq, ticket_no, title, description, type, priority, reported_by, reporter_name, due_date, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [p.id, seq, ticketNo, b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, req.user.id])
+        `INSERT INTO tickets (project_id, seq, source, ticket_no, title, description, type, priority, reported_by, reporter_name, due_date, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [p.id, seq, source, ticketNo, b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, req.user.id])
       await setAssignees(tx, insertId, b.assignee_ids)
       await addAttachments(tx, insertId, req.user.id, req.files, b.links)
       await log(tx, insertId, req.user.id, 'created', ticketNo)
@@ -278,6 +315,16 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
   }
   const p = perms(req)
   const assignee = assignees.some(a => a.user_id === req.user.id)
+  if (isClient(req)) {
+    return res.json({
+      ticket: { ...t, project_name: proj?.name, client_name: proj?.client_name, created_by_name: creator?.name || null },
+      client: true, assignees: [], attachments, comments: comments.filter(c => c.source !== 'time_note'),
+      time_logs: [], time_events: [], per_user: [], total_seconds: 0,
+      activity: activity.filter(a => ['created', 'status', 'attached'].includes(a.action)),
+      my_timer: { state: 'idle', session_seconds: 0, running_for: 0 },
+      can: { edit: false, status: false, close: t.status !== 'closed', attach: true, delete: false },
+    })
+  }
   res.json({
     ticket: { ...t, project_name: proj?.name, client_name: proj?.client_name, created_by_name: creator?.name || null },
     assignees, attachments, comments,
@@ -289,7 +336,9 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
     my_timer: await timerState({ query }, id, req.user.id),
     can: {
       edit: !!p.edit || t.created_by === req.user.id,
-      status: !!p.edit || assignee || t.created_by === req.user.id,
+      status: t.status !== 'closed' ? (!!p.edit || assignee || t.created_by === req.user.id) : isAdmin(req),
+      timer: assignee, // only assignees start / pause / stop the timer
+      close: isAdmin(req), // only admins and clients close tickets
       attach: !!p.create || !!p.edit || assignee,
       delete: !!p.edit,
     },
@@ -298,6 +347,7 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 
 // Edit details.
 r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
   const t = await getTicket(req.params.id, req)
   if (!perms(req).edit && t.created_by !== req.user.id) throw fail(403, 'Only the person who raised this ticket or an editor can change it.')
   const b = editBody.parse(req.body)
@@ -319,11 +369,15 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   const { status } = z.object({ status: z.enum(STATUSES) }).parse(req.body)
   const t = await getTicket(req.params.id, req)
-  if (!perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
+  // Closing (and anything about a closed ticket) is for admins and clients only; clients can only close.
+  if (isClient(req) && status !== 'closed') throw fail(403, 'Clients can close a ticket; other status changes are made by our team.')
+  if (!isAdmin(req) && !isClient(req) && (status === 'closed' || t.status === 'closed')) throw fail(403, 'Only an admin or the client can close a ticket, and only an admin can reopen it.')
+  if (!isClient(req) && !perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
   if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
   let stopped = 0
   await transaction(async tx => {
-    await tx.query('UPDATE tickets SET status = ?, completed_at = ? WHERE id = ?', [status, status === 'completed' ? new Date() : null, t.id])
+    await tx.query('UPDATE tickets SET status = ?, completed_at = ?, closed_at = ? WHERE id = ?',
+      [status, status === 'completed' ? new Date() : status === 'closed' ? t.completed_at : null, status === 'closed' ? new Date() : null, t.id])
     await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status]} → ${LABEL[status]}`)
     // Any status change stops every running or paused timer on the ticket. Who still has one?
     const active = await tx.query(
@@ -381,6 +435,7 @@ r.delete('/:id/attachments/:aid', requirePerm('tickets', 'view'), async (req, re
 
 r.get('/files/:aid', requirePerm('tickets', 'view'), async (req, res) => {
   const [a] = await query("SELECT * FROM ticket_attachments WHERE id = ? AND kind = 'file'", [req.params.aid])
+  if (a) await getTicket(a.ticket_id, req) // only people who can see the ticket get its files
   const file = a && path.join(DIR, path.basename(a.stored_name))
   if (!a || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
   res.setHeader('Content-Type', a.mime_type)
@@ -399,9 +454,12 @@ r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
 
 // Timer: start / pause / resume / stop. One running timer per person across all tickets.
 r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
   const b = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']), note: opt(1000), switch: z.boolean().optional() }).parse(req.body)
   const t = await getTicket(req.params.id, req)
-  if (t.status === 'completed' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This ticket is completed. Move it back to another status to start a timer.')
+  // Only the people assigned to the ticket run its timer (stop stays allowed so nobody is left with one running).
+  if (b.action !== 'stop' && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
+  if (['completed', 'closed'].includes(t.status) && (b.action === 'start' || b.action === 'resume')) throw fail(409, `This ticket is ${LABEL[t.status].toLowerCase()}. Move it back to another status to start a timer.`)
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.user.id]) // one click at a time per person
     const s = await timerState(tx, t.id, req.user.id)
@@ -451,6 +509,7 @@ r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
 
 // Log time by hand (forgot to start the timer).
 r.post('/:id/time', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
   const b = z.object({
     date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date.'),
     minutes: z.coerce.number().int().min(1, 'Enter the time spent.').max(24 * 60, 'At most 24 hours in one entry.'),

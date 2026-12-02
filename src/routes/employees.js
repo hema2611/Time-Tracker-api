@@ -41,7 +41,7 @@ const storage = multer.diskStorage({
 })
 const upload = multer({
   storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+  limits: { fileSize: 2 * 1024 * 1024 }, // 2 MB
   fileFilter: (req, file, cb) =>
     /^image\/(png|jpe?g|webp|gif)$/.test(file.mimetype) ? cb(null, true) : cb(Object.assign(new Error('Please upload an image (PNG, JPG, WEBP or GIF).'), { status: 400 })),
 })
@@ -60,6 +60,13 @@ const empSchema = z.object({
   blood_group: z.enum(['A+', 'A-', 'A1+', 'A1-', 'A2+', 'A2-', 'B+', 'B-', 'AB+', 'AB-', 'A1B+', 'A1B-', 'A2B+', 'A2B-', 'O+', 'O-'], { message: 'Select a blood group.' }),
   phone: z.string().regex(/^\d{10}$/, 'Enter a 10-digit mobile number.'),
   emergency_contact: z.string().regex(/^\d{10}$/, 'Enter a 10-digit mobile number.'),
+  emergency_contact_name: z.string().trim().min(1, 'Emergency contact name is required.').max(160),
+  address: z.string().trim().min(1, 'Address is required.').max(500),
+  // Assets — all optional
+  laptop_type: z.preprocess(d, z.enum(['office', 'personal']).nullable()),
+  laptop_code: text(80),
+  assets: z.preprocess(v => (Array.isArray(v) ? v : []), z.array(z.enum(['charger', 'mouse', 'keyboard', 'laptop_bag'])))
+    .transform(a => (a.length ? JSON.stringify([...new Set(a)]) : null)),
   aadhar_no: z.string().regex(/^\d{12}$/, 'Enter a 12-digit Aadhaar number.'),
   photo: z.string().min(1, 'A photo is required.').max(255),
   // Professional information
@@ -78,7 +85,7 @@ const empSchema = z.object({
 })
 
 // access_role is written here; user_id is set by syncLogin (the employee's login) below.
-const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'bank_name', 'account_no', 'ifsc', 'branch_name']
 
 // Photo upload -> returns the stored filename, which the form then saves on the employee.
 r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), (req, res) => {
@@ -166,8 +173,10 @@ async function syncLogin(db, req, empId, body) {
 const dupMessage = e => e.code !== 'ER_DUP_ENTRY' ? null
   : /email/.test(e.sqlMessage || '') ? 'Another employee already uses this email.' : 'An employee with this number already exists.'
 
+const parse = b => { const body = empSchema.parse(b); if (body.laptop_type !== 'office') body.laptop_code = null; return body }
+
 r.post('/', requirePerm('employees', 'create'), async (req, res) => {
-  const body = empSchema.parse(req.body)
+  const body = parse(req.body)
   try {
     const out = await transaction(async db => {
       const { insertId } = await db.query(
@@ -185,7 +194,7 @@ r.post('/', requirePerm('employees', 'create'), async (req, res) => {
 })
 
 r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
-  const body = empSchema.parse(req.body)
+  const body = parse(req.body)
   try {
     const out = await transaction(async db => {
       const { affectedRows } = await db.query(

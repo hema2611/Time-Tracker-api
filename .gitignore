@@ -7,3 +7,5 @@ uploads/
 .claude/settings.local.json
 private_uploads/
 logs/
+
+.cache/

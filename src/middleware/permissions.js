@@ -36,6 +36,12 @@ export async function permissionsFor(user) {
   if (user.role === 'admin') {
     return { admin: true, role: null, modules: Object.fromEntries(MODULE_KEYS.map(k => [k, full()])) }
   }
+  // Clients: the Ticketing System only (see and raise tickets on their own projects).
+  if (user.role === 'client') {
+    const modules = Object.fromEntries(MODULE_KEYS.map(k => [k, none()]))
+    modules.tickets = { view: true, create: true, edit: false }
+    return { admin: false, client: true, role: { id: 0, name: 'Client' }, modules }
+  }
   const rows = await query(
     `SELECT r.id AS role_id, r.name AS role_name, rp.module_key, rp.can_view, rp.can_create, rp.can_edit
        FROM employees e
