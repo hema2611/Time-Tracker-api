@@ -5,8 +5,9 @@ import crypto from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
-import { query, audit } from '../db.js'
+import { query, transaction, audit } from '../db.js'
 import { dayFor, today } from '../attendance.js'
+import { allotState, closeOpen } from '../allotTimer.js'
 import config from '../config.js'
 
 const r = Router()
@@ -14,6 +15,12 @@ const db = { query }
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 
 const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed']
+
+// "today" in the office's timezone (stored times are UTC), to match the work-allotment routes.
+const off = config.attendance.tzOffsetMinutes
+const TZ = `${off < 0 ? '-' : '+'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`
+const LOCAL = col => `DATE(CONVERT_TZ(${col}, '+00:00', '${TZ}'))`
+const TODAY = `DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '${TZ}'))`
 
 const pairLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
   message: { error: 'Too many sign-in attempts. Try again in 15 minutes.' } })
@@ -94,6 +101,13 @@ async function requireDevice(req, res, next) {
   next()
 }
 
+// The office Wi-Fi names, so the agent only reads GPS when the person is NOT on a known ImagiNET network
+// (on office Wi-Fi the place is already known; off it, track location).
+r.get('/office-wifi', requireDevice, async (req, res) => {
+  const rows = await query("SELECT value FROM office_networks WHERE kind = 'wifi'")
+  res.json({ ssids: rows.map(r => r.value) })
+})
+
 // The unproductive sites/apps this person's agent should watch for (rules that allow their role are left out).
 r.get('/rules', requireDevice, async (req, res) => {
   const [u] = await query('SELECT role FROM users WHERE id = ?', [req.device.user_id])
@@ -110,6 +124,83 @@ r.get('/today', requireDevice, async (req, res) => {
 
 r.get('/me', requireDevice, (req, res) =>
   res.json({ device: { id: req.device.id, name: req.device.name }, user: { name: req.device.user_name, email: req.device.user_email } }))
+
+// Is the person working on something right now, and for how long on what? Drives the widget's "no project"
+// warning, the per-project time, the "today by project" breakdown, and the compulsory gate. A running TICKET
+// counts (it auto-pauses the project), otherwise a running PROJECT.
+// { working, kind, name, projectSeconds (time on the current item today), today:[{name,seconds,running}] }.
+const SECS = col => `SUM(CASE WHEN ${col}.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, ${col}.started_at, NOW()) ELSE ${col}.seconds END)`
+r.get('/active-work', requireDevice, async (req, res) => {
+  const uid = req.device.user_id
+  // Today's time per project (open timers counted up to now).
+  const today = await query(
+    `SELECT p.name, ${SECS('l')} AS seconds, MAX(l.ended_at IS NULL) AS running
+       FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
+      WHERE l.user_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}
+      GROUP BY p.id, p.name HAVING seconds > 0 ORDER BY seconds DESC`, [uid])
+  const breakdown = today.map(r => ({ name: r.name, seconds: Number(r.seconds) || 0, running: !!r.running }))
+
+  const [tix] = await query(
+    `SELECT t.id, t.ticket_no, t.title FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id
+      WHERE l.user_id = ? AND l.ended_at IS NULL ORDER BY l.started_at DESC LIMIT 1`, [uid])
+  if (tix) {
+    const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM ticket_time_logs l WHERE l.user_id = ? AND l.ticket_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, tix.id])
+    return res.json({ working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown })
+  }
+  const run = breakdown.find(b => b.running)
+  if (run) return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown })
+  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown })
+})
+
+// Today's projects allotted to this person, with each timer's state — so the agent's "start your project"
+// gate can offer them as one-tap start buttons (no portal trip). Empty list → the gate sends them to the portal.
+const myProjectsToday = uid => query(
+  `SELECT a.id AS aid, i.project_id AS pid, p.name
+     FROM work_allotments a
+     JOIN work_allotment_items i ON i.allotment_id = a.id
+     JOIN work_allotment_members m ON m.item_id = i.id
+     JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
+     JOIN project_master p ON p.id = i.project_id
+    WHERE ${LOCAL('a.created_at')} = ${TODAY}
+    ORDER BY p.name`, [uid])
+
+r.get('/my-projects', requireDevice, async (req, res) => {
+  const rows = await myProjectsToday(req.device.user_id)
+  const projects = await Promise.all(rows.map(async r => ({ ...r, ...(await allotState({ query }, r.aid, r.pid, req.device.user_id)) })))
+  res.json({ projects })
+})
+
+// Start (or resume) one allotted project's timer from the agent. Same guards as the portal:
+// only today's work, not after EOD, one timer at a time, and a running ticket blocks it.
+r.post('/start-project', requireDevice, async (req, res) => {
+  const { aid, pid } = z.object({ aid: z.coerce.number().int(), pid: z.coerce.number().int() }).parse(req.body)
+  const uid = req.device.user_id
+  const [allot] = await myProjectsToday(uid).then(rows => rows.filter(r => r.aid === aid && r.pid === pid))
+  if (!allot) return res.status(404).json({ error: 'This project is not allotted to you today.' })
+  try {
+    const out = await transaction(async tx => {
+      await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid]) // one action at a time per person
+      const s = await allotState(tx, aid, pid, uid)
+      if (s.state === 'running') return s
+      const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [aid, pid, uid])
+      if (eod) { const e = new Error('Your EOD for this project is submitted, so it is closed for today.'); e.status = 409; throw e }
+      const [tix] = await tx.query('SELECT t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL LIMIT 1', [uid])
+      if (tix) { const e = new Error(`A ticket timer is running on ${tix.ticket_no}. Pause or stop it first.`); e.status = 409; throw e }
+      const [other] = await tx.query(
+        `SELECT p.name FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
+          WHERE l.user_id = ? AND l.ended_at IS NULL AND NOT (l.allotment_id = ? AND l.project_id = ?) LIMIT 1`, [uid, aid, pid])
+      if (other) { const e = new Error(`Your timer is running on ${other.name}. Pause or stop it first.`); e.status = 409; throw e }
+      await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, started_at) VALUES (?, ?, ?, NOW())', [aid, pid, uid])
+      const action = s.state === 'paused' ? 'resume' : 'start'
+      await tx.query('INSERT INTO allot_time_events (allotment_id, project_id, user_id, action) VALUES (?, ?, ?, ?)', [aid, pid, uid, action])
+      return allotState(tx, aid, pid, uid)
+    })
+    await audit(db, req, 'agent_started_project', 'work_allotment', aid, { project_id: pid })
+    res.json(out)
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.status ? e.message : 'Could not start the timer.' })
+  }
+})
 
 // A batch of events (the agent queues them while offline and sends them later).
 // Re-sent events are ignored thanks to (device_id, client_id).
@@ -139,6 +230,10 @@ r.post('/events', requireDevice, async (req, res) => {
   }
   await query('UPDATE agent_devices SET last_seen_at = UTC_TIMESTAMP(), last_ip = ?, agent_version = COALESCE(?, agent_version) WHERE id = ?',
     [(req.ip || '').slice(0, 45), version ?? null, req.device.id])
+  // Uninstall / install mark the device so admins see which machine lost (or got back) its agent.
+  const types = new Set(events.map(e => e.type))
+  if (types.has('agent_start') || types.has('agent_installed')) await query('UPDATE agent_devices SET uninstalled_at = NULL WHERE id = ?', [req.device.id])
+  else if (types.has('agent_uninstall')) await query('UPDATE agent_devices SET uninstalled_at = UTC_TIMESTAMP() WHERE id = ? AND uninstalled_at IS NULL', [req.device.id])
   // Every event the agent sent is confirmed, so it can drop them from its queue (future-dated ones are dropped too).
   res.json({ accepted: events.map(e => e.id), stored: rows.length })
 })
