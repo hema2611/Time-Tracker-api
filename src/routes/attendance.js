@@ -6,6 +6,7 @@ import { query, audit } from '../db.js'
 import ExcelJS from 'exceljs'
 import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit } from '../attendance.js'
 import { stopAllTimers } from '../allotTimer.js'
+import { kick } from '../agentSockets.js'
 import config from '../config.js'
 
 const r = Router()
@@ -96,10 +97,87 @@ r.get('/day', async (req, res) => {
   const [person] = await query(`SELECT id, name, role FROM users WHERE id = ? AND ${IN_TRACKED}`, [userId, ...TRACKED])
   if (!person) return res.status(404).json({ error: 'Attendance is not tracked for this person.' })
   const devices = await query(
-    'SELECT name, platform, agent_version AS version, last_seen_at AS lastSeen, uninstalled_at AS uninstalledAt FROM agent_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC', [userId])
+    'SELECT id, name, platform, agent_version AS version, last_seen_at AS lastSeen, uninstalled_at AS uninstalledAt FROM agent_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC', [userId])
+  // Any admin "sign in only for this person" exception still waiting on one of these computers.
+  if (devices.length) {
+    const resv = await query(
+      `SELECT r.id, r.device_name, r.platform, r.assigned_user_id, u.name AS assignedName
+         FROM device_reassignments r JOIN users u ON u.id = r.assigned_user_id
+        WHERE r.used_at IS NULL AND r.cancelled_at IS NULL AND (r.device_name, r.platform) IN (${devices.map(() => '(?, ?)').join(', ')})`,
+      devices.flatMap(d => [d.name, d.platform]))
+    for (const d of devices) {
+      const m = resv.find(x => x.device_name === d.name && x.platform === d.platform)
+      d.reservation = m ? { id: m.id, userId: m.assigned_user_id, name: m.assignedName } : null
+    }
+  }
   const day = await dayFor(userId, date)
   day.projects = await projectSplit(userId, date) // the per-project split that sits beside the working hours
   res.json({ date, today: today(), person, devices, day })
+})
+
+// ---- Admin: log a computer out of the agent, and the one-time "someone else signs in here" exception ----
+const adminOnly = (req, res, next) => req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Only an admin can do this.' })
+
+// People an admin may reserve a computer for: tracked, still-working staff who can use the agent.
+r.get('/assignable', adminOnly, async (req, res) => {
+  const rows = await query(
+    `SELECT u.id, u.name, u.role FROM users u JOIN employees e ON e.user_id = u.id
+      WHERE u.${IN_TRACKED} AND u.status = 'active' AND e.status IN ('active', 'notice_period') ORDER BY u.name`, TRACKED)
+  res.json({ people: rows })
+})
+
+// Log a computer out of the agent (revoke its sign-in). One physical computer can hold several device
+// records (one per past sign-in), so the admin sends every id for that machine and they are all revoked
+// together. The agent signs itself out on its next sync and returns to the PIN screen; any timers still
+// running for that person are stopped so their hours stop here. Optional assignToUserId reserves the next
+// sign-in on that computer for one named person, so borrowed time goes to the right user.
+r.post('/devices/logout', adminOnly, async (req, res) => {
+  const { ids, assignToUserId } = z.object({
+    ids: z.array(z.coerce.number().int()).min(1).max(50),
+    assignToUserId: z.coerce.number().int().optional(),
+  }).parse(req.body)
+  const devs = await query(
+    `SELECT id, user_id, name, platform FROM agent_devices WHERE id IN (${ids.map(() => '?').join(', ')}) AND revoked_at IS NULL`, ids)
+  if (!devs.length) return res.status(404).json({ error: 'That computer is not signed in.' })
+  const owner = devs[0].user_id, { name, platform } = devs[0]
+  if (devs.some(d => d.user_id !== owner || d.name !== name || d.platform !== platform))
+    return res.status(400).json({ error: 'Those sign-ins are not all the same computer and person.' })
+
+  let assigned = null
+  if (assignToUserId !== undefined) {
+    if (assignToUserId === owner) return res.status(400).json({ error: 'That is the person you are logging out. Pick someone else, or log out without reserving it.' })
+    const [u] = await query(
+      `SELECT u.id, u.name FROM users u JOIN employees e ON e.user_id = u.id
+        WHERE u.id = ? AND u.${IN_TRACKED} AND u.status = 'active' AND e.status IN ('active', 'notice_period')`, [assignToUserId, ...TRACKED])
+    if (!u) return res.status(400).json({ error: 'That person cannot use the agent, so this computer cannot be reserved for them.' })
+    assigned = u
+  }
+
+  await query(`UPDATE agent_devices SET revoked_at = UTC_TIMESTAMP() WHERE id IN (${devs.map(() => '?').join(', ')})`, devs.map(d => d.id))
+  kick(devs.map(d => d.id)) // tell those agents to sign out now, over the live socket (poll/401 is the fallback)
+  let stopped = 0
+  try { stopped = await stopAllTimers({ query }, owner, 'Stopped automatically: logged out of the agent by admin') } catch { /* best effort */ }
+  await audit({ query }, req, 'agent_device_logged_out', 'agent_device', devs[0].id, { user_id: owner, device: name, signins: devs.length })
+
+  if (assigned) {
+    // Replace any earlier pending reservation on this computer, then record the new one.
+    await query('UPDATE device_reassignments SET cancelled_at = UTC_TIMESTAMP() WHERE device_name = ? AND platform = ? AND used_at IS NULL AND cancelled_at IS NULL', [name, platform])
+    const { insertId } = await query(
+      'INSERT INTO device_reassignments (device_name, platform, assigned_user_id, created_by) VALUES (?, ?, ?, ?)',
+      [name, platform, assigned.id, req.user.id])
+    await audit({ query }, req, 'agent_device_reserved', 'agent_device', devs[0].id, { device: name, for_user_id: assigned.id })
+    return res.json({ ok: true, stoppedTimers: stopped, reservation: { id: insertId, userId: assigned.id, name: assigned.name } })
+  }
+  res.json({ ok: true, stoppedTimers: stopped, reservation: null })
+})
+
+// Cancel a pending reservation (end the exception); the computer is then free for anyone again.
+r.delete('/reservations/:id', adminOnly, async (req, res) => {
+  const id = z.coerce.number().int().parse(req.params.id)
+  const out = await query('UPDATE device_reassignments SET cancelled_at = UTC_TIMESTAMP() WHERE id = ? AND used_at IS NULL AND cancelled_at IS NULL', [id])
+  if (!out.affectedRows) return res.status(404).json({ error: 'That reservation is no longer active.' })
+  await audit({ query }, req, 'agent_device_reservation_cancelled', 'device_reassignment', id, {})
+  res.json({ ok: true })
 })
 
 // Everyone on the team (not clients) with their day totals and status right now.
@@ -120,7 +198,13 @@ r.get('/team', async (req, res) => {
       unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location, manual: d.manual, official: d.official,
       claudeMinutes: d.claudeMinutes, officeDayMinutes: d.officeDayMinutes, extension: d.extension })
   }
-  res.json({ date, today: today(), people: rows })
+  // Pending "sign in only for this person" exceptions, so an admin can see and cancel them even after
+  // the logged-out device has gone from the lists.
+  const reservations = await query(
+    `SELECT r.id, r.device_name AS device, u.name AS forName
+       FROM device_reassignments r JOIN users u ON u.id = r.assigned_user_id
+      WHERE r.used_at IS NULL AND r.cancelled_at IS NULL ORDER BY r.id DESC`)
+  res.json({ date, today: today(), people: rows, reservations })
 })
 
 // Month report: one row per person per day they worked, plus per-person totals.

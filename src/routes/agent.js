@@ -68,10 +68,26 @@ r.post('/pair', pairLimit, async (req, res) => {
     await audit(db, req, 'agent_pair_refused', 'user', user.id, { reason: 'no active employee record', device: b.deviceName })
     return res.status(403).json({ error: 'You are not in the Employee Master yet. Ask your admin to add you, then sign in again.' })
   }
+  // Admin exception: if this computer has been reserved for one named person (after the owner was
+  // logged out), only that person may sign in here until they do or an admin cancels it.
+  const [reserve] = await query(
+    'SELECT id, assigned_user_id FROM device_reassignments WHERE device_name = ? AND platform = ? AND used_at IS NULL AND cancelled_at IS NULL ORDER BY id DESC LIMIT 1',
+    [b.deviceName, b.platform])
+  if (reserve && reserve.assigned_user_id !== user.id) {
+    const [who] = await query('SELECT name FROM users WHERE id = ?', [reserve.assigned_user_id])
+    await audit(db, req, 'agent_pair_refused', 'user', user.id, { reason: 'device reserved for someone else', device: b.deviceName })
+    return res.status(403).json({ error: `Your admin has set this computer aside for ${who?.name || 'another person'}. Ask your admin if you need to sign in here.` })
+  }
   const token = crypto.randomBytes(32).toString('hex')
   const { insertId } = await query(
     'INSERT INTO agent_devices (user_id, name, platform, agent_version, token_hash, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, UTC_TIMESTAMP(), UTC_TIMESTAMP())',
     [user.id, b.deviceName, b.platform, b.version ?? null, sha256(token)])
+  // Consume the reservation now that the reserved person has signed in; the computer is free again afterwards.
+  if (reserve) await query('UPDATE device_reassignments SET used_at = UTC_TIMESTAMP() WHERE id = ?', [reserve.id])
+  // One active sign-in per person per computer: a fresh pairing supersedes this person's older tokens for the
+  // same machine, so the device list does not pile up a row for every sign-in.
+  await query('UPDATE agent_devices SET revoked_at = UTC_TIMESTAMP() WHERE user_id = ? AND name = ? AND platform = ? AND id <> ? AND revoked_at IS NULL',
+    [user.id, b.deviceName, b.platform, insertId])
   req.user = user
   await audit(db, req, 'agent_paired', 'agent_device', insertId, { device: b.deviceName, platform: b.platform })
   res.json({ token, device: { id: insertId, name: b.deviceName }, user: { id: user.id, name: user.name, email: user.email } })

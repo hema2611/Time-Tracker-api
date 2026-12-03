@@ -78,4 +78,6 @@ ${err.stack || err}
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 
-app.listen(config.port, () => { console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`); import('./speech.js').then(m => m.warmUp()) })
+const server = app.listen(config.port, () => { console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`); import('./speech.js').then(m => m.warmUp()) })
+// Live push to the desktop agents (instant sign-out when an admin logs a computer out).
+import('./agentSockets.js').then(m => m.attach(server))
