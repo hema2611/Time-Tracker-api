@@ -13,26 +13,42 @@ const r = Router()
 const db = { query }
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 
-const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location']
+const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed']
 
 const pairLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
   message: { error: 'Too many sign-in attempts. Try again in 15 minutes.' } })
 
-// Sign in from the agent: checks the tracker email + password and pairs this computer.
-// The token is returned once; the server keeps only its hash.
+// Sign in from the agent and pair this computer. Staff now sign in with their 4-digit PIN alone
+// (the PIN decides who signs in), matching the web portal; email + password is still accepted so
+// older installed agents keep working. The token is returned once; the server keeps only its hash.
 r.post('/pair', pairLimit, async (req, res) => {
   const b = z.object({
-    email: z.string().trim().toLowerCase(),
-    password: z.string(),
+    pin: z.string().regex(/^\d{4}$/).optional(),
+    email: z.string().trim().toLowerCase().optional(),
+    password: z.string().optional(),
     deviceName: z.string().trim().min(1).max(120),
     platform: z.enum(['windows', 'mac', 'linux']),
     version: z.string().max(20).optional(),
   }).parse(req.body)
-  const [user] = await query('SELECT * FROM users WHERE email = ?', [b.email])
-  const ok = user?.password_hash && user.status === 'active' && await bcrypt.compare(b.password, user.password_hash)
-  if (!ok) {
-    await audit(db, req, 'agent_pair_failed', 'user', user?.id ?? null, { email: b.email, device: b.deviceName })
-    return res.status(401).json({ error: 'Email or password is wrong.' })
+  let user, ok
+  if (b.pin) {
+    // Each PIN belongs to one employee; look them up by it, then check it against the stored hash.
+    ;[user] = await query(
+      "SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin = ? AND u.role <> 'client'", [b.pin])
+    ok = user?.password_hash && user.status === 'active' && await bcrypt.compare(b.pin, user.password_hash)
+    if (!ok) {
+      await audit(db, req, 'agent_pair_failed', 'user', user?.id ?? null, { device: b.deviceName })
+      return res.status(401).json({ error: 'That PIN is not right.' })
+    }
+  } else if (b.email && b.password) {
+    ;[user] = await query('SELECT * FROM users WHERE email = ?', [b.email])
+    ok = user?.password_hash && user.status === 'active' && await bcrypt.compare(b.password, user.password_hash)
+    if (!ok) {
+      await audit(db, req, 'agent_pair_failed', 'user', user?.id ?? null, { email: b.email, device: b.deviceName })
+      return res.status(401).json({ error: 'Email or password is wrong.' })
+    }
+  } else {
+    return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
   }
   // Only tracked roles (team lead, developers, designers, testers) use the agent; admin, HR and clients do not.
   if (!config.attendance.trackedRoles.includes(user.role)) {
