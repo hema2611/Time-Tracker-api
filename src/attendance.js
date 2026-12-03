@@ -30,7 +30,7 @@ export const BREAK_REASONS = {
   pc_issue: { label: 'PC / power / internet problem' },
   other: { label: 'Other' }, // the person types the reason; counted as a break
 }
-const OFF = { shutdown: 'Shut down', agent_quit: 'Agent closed' }
+const OFF = { shutdown: 'Shut down', agent_quit: 'Agent closed', agent_uninstall: 'Agent uninstalled', phone_out: 'Checked out' }
 
 // events: [{ type, at (ms), idleSince? (ms) }] sorted by time, all of the person's computers together.
 export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
@@ -44,7 +44,7 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
   const answers = []
   for (const e of events) {
     if (e.type === 'break_reason') { answers.push(e); continue } // applied after the pieces are built
-    if (e.type === 'flagged_use' || e.type === 'location') continue // reported apart; they never change work/idle/break
+    if (e.type === 'flagged_use' || e.type === 'location' || e.type === 'agent_installed') continue // reported apart; they never change work/idle/break
     // No sign of life for too long while "working": the agent was not running (or the PC was off).
     if (state === 'work' && lastAt !== null && e.at - lastAt > gapMinutes * MIN) {
       go('offline', lastAt + MIN, 'Agent not running')
@@ -157,18 +157,44 @@ async function eventsBetween(userId, start, end) {
       idleSince: ms(d.idleSince), reason: d.reason, note: d.note, from: ms(d.from), to: ms(d.to),
       signals: 'idle' in d ? { idle: d.idle, ai: !!d.ai, up: d.up, browser: d.browser, ext: d.ext } : null,
       use: r.type === 'flagged_use' ? { label: d.label, kind: d.kind, how: d.how, secs: d.secs } : null,
+      inst: r.type === 'agent_installed' || r.type === 'agent_uninstall' ? { version: d.version, previous: d.previous, kind: d.kind } : null,
       loc: r.type === 'location' ? { wifi: d.wifi, lat: d.lat, lon: d.lon, acc: d.acc } : null }
   })
+}
+
+// A phone check-out pauses working hours until the next phone check-in (or for the rest of the day).
+// PC activity inside a paused stretch is left out, and a 'phone_out' event ends the work there.
+export function pausedWindows(m, dayEnd) {
+  const list = m?.list || []
+  const out = []
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].kind !== 'out') continue
+    const next = list.slice(i + 1).find(x => x.kind === 'in')
+    out.push([list[i].at, next ? next.at : dayEnd])
+  }
+  return out
+}
+export function withCheckouts(events, m, dayEnd) {
+  const wins = pausedWindows(m, dayEnd)
+  if (!wins.length) return events
+  const paused = t => wins.some(([a, b]) => t >= a && t < b)
+  // Checked in again while the PC is on (heard from in the last few minutes): work resumes at the check-in,
+  // not at the PC's next once-a-minute heartbeat (otherwise the first minute shows "PC offline").
+  const resumes = wins.filter(([, b]) => b < dayEnd && events.some(e => e.at <= b && e.at > b - 3 * MIN))
+    .map(([, b]) => ({ type: 'phone_in', at: b }))
+  return [...events.filter(e => !paused(e.at)), ...wins.map(([a]) => ({ type: 'phone_out', at: a })), ...resumes].sort((x, y) => x.at - y.at)
 }
 
 // One office day for one person, with the checks the manager should look at.
 export async function dayFor(userId, date) {
   const [start, end] = dayBounds(date)
-  const events = await eventsBetween(userId, start, end)
+  const raw = await eventsBetween(userId, start, end)
+  const m = (await manualBetween(userId, start, end))[date]
+  const events = withCheckouts(raw, m, end)
   const day = buildDay(events, { dayEnd: end })
   const offices = await officeNetworks()
   day.location = locationOf(events, day, offices)
-  day.manual = manualSummary((await manualBetween(userId, start, end))[date], day, offices, end)
+  day.manual = manualSummary(m, day, offices, end, Date.now(), raw)
   day.flags = await dayFlags(userId, events, day, start, end)
   if (day.manual?.flags) day.flags.push(...day.manual.flags)
   day.official = officialTimes(day)
@@ -177,8 +203,8 @@ export async function dayFor(userId, date) {
 }
 
 // What the desktop agent shows its user, so the web page matches it:
-// the 9-hour office day, time with Claude working, and whether the browser extension is reporting.
-const OFFICE_DAY_MINUTES = +(process.env.OFFICE_DAY_MINUTES || 9 * 60)
+// the 8-hour working day, time with Claude working, and whether the browser extension is reporting.
+const OFFICE_DAY_MINUTES = +(process.env.OFFICE_DAY_MINUTES || 8 * 60) // 8 working hours; the 9–6 shift includes a 1-hour break
 function agentDetails(events, day) {
   const beats = events.filter(e => e.type === 'heartbeat' && e.signals)
   const inWork = t => day.pieces.some(p => p.kind !== 'idle' && p.kind !== 'break' && p.kind !== 'offline' && Date.parse(p.start) <= t && Date.parse(p.end) > t)
@@ -195,6 +221,27 @@ function agentDetails(events, day) {
     extension: browser, // 'on' | 'off' (browser used, extension silent) | 'other' (unsupported browser) | null (no browser seen)
     lastSignalAt: last ? new Date(last.at).toISOString() : null,
   }
+}
+
+// How a person's day splits across projects, from the project + ticket timers (allot_time_logs / ticket_time_logs).
+// This is the "working on what" view that sits beside the presence-based working hours. [{ name, minutes }] desc.
+export async function projectSplit(userId, date) {
+  const [start, end] = dayBounds(date)
+  const fmt = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ')
+  const s = fmt(start), e = fmt(end)
+  const SEC = 'SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END)'
+  const [proj, tix] = await Promise.all([
+    query(`SELECT p.id, p.name, ${SEC} AS secs FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
+            WHERE l.user_id = ? AND l.started_at >= ? AND l.started_at < ? GROUP BY p.id, p.name`, [userId, s, e]),
+    query(`SELECT p.id, p.name, ${SEC} AS secs FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id JOIN project_master p ON p.id = t.project_id
+            WHERE l.user_id = ? AND l.started_at >= ? AND l.started_at < ? GROUP BY p.id, p.name`, [userId, s, e]),
+  ])
+  const by = new Map()
+  for (const r of [...proj, ...tix]) {
+    const prev = by.get(r.id) || { name: r.name, minutes: 0 }
+    by.set(r.id, { name: r.name, minutes: prev.minutes + Math.round(Number(r.secs) / 60) })
+  }
+  return [...by.values()].filter(x => x.minutes > 0).sort((a, b) => b.minutes - a.minutes)
 }
 
 // ---- Check-in / check-out location (only what was available: network, Wi-Fi name, exact place) ----
@@ -276,6 +323,23 @@ export function patternFlags(events, day) {
   return { flags, aiBeats: withSignals.filter(e => e.signals.ai).length, hasSignals: withSignals.length > 0 }
 }
 
+// Silent stretches inside office hours, after the first sign of the agent that day. The event before the
+// silence says why: sleep, shut down, closed, uninstalled - or nothing (ended by force, blocked, crashed, PC lost power).
+const CAUSE = { suspend: 'PC asleep', shutdown: 'PC shut down', agent_quit: 'agent closed', agent_uninstall: 'agent uninstalled' }
+export function untrackedGaps(events, dayStart, until) {
+  const oStart = dayStart + officeStartHour * 60 * MIN, oEnd = dayStart + officeEndHour * 60 * MIN
+  const agent = events.filter(e => e.type !== 'break_reason' && e.type !== 'phone_in' && e.type !== 'phone_out')
+  const gaps = []
+  const add = (prev, to) => {
+    const from = Math.max(prev.at, oStart), end = Math.min(to, oEnd, until)
+    if (end - from > silentMinutes * MIN) gaps.push({ from, to: end, minutes: Math.round((end - from) / MIN), cause: CAUSE[prev.type] || 'agent stopped without closing' })
+  }
+  for (let i = 1; i < agent.length; i++) add(agent[i - 1], agent[i].at)
+  // A finished day: silence from the last event to office end counts too. Today the live 'silent' flag covers it.
+  if (agent.length && until >= dayStart + 24 * 60 * MIN) add(agent[agent.length - 1], oEnd)
+  return gaps
+}
+
 async function dayFlags(userId, events, day, start, end) {
   if (!events.length) return []
   const { flags, aiBeats, hasSignals } = patternFlags(events, day)
@@ -301,6 +365,21 @@ async function dayFlags(userId, events, day, start, end) {
       const since = new Date(lastAt + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
       flags.push({ code: 'silent', text: `No word from the agent since ${since} (${Math.round((now - lastAt) / MIN)} min) during office hours. The computer or the agent may be off.` })
     }
+  }
+
+  // Agent removed or installed again today (reported by the uninstaller / the agent itself).
+  const at = ms => new Date(ms + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
+  const removed = events.filter(e => e.type === 'agent_uninstall')
+  if (removed.length) flags.push({ code: 'uninstalled', text: `The agent was uninstalled at ${removed.map(e => at(e.at)).join(', ')}.` })
+  const again = events.filter(e => e.type === 'agent_installed' && (e.inst?.kind === 'reinstall' || (e.inst?.kind === 'first' && removed.length)))
+  if (again.length) flags.push({ code: 'reinstalled', text: `The agent was installed again at ${again.map(e => at(e.at)).join(', ')}.` })
+
+  // Not tracked: stretches in office hours with no word from the agent, and why it stopped (if it said).
+  const gaps = untrackedGaps(events, start, Math.min(now, end))
+  if (gaps.length) {
+    const mins = gaps.reduce((s, g) => s + g.minutes, 0)
+    flags.push({ code: 'untracked', text: `Not tracked for ${mins} min in office hours: ` +
+      gaps.map(g => `${at(g.from)}–${at(g.to)} (${g.cause})`).join('; ') + '.', gaps })
   }
 
   // A computer signed in for this person for the first time today, while they already had another one.
@@ -337,10 +416,10 @@ export async function monthFor(userId, month) {
   // A day with only a phone check-in (PC never on) is still a day to report.
   const dates = [...new Set([...Object.keys(byDay), ...Object.keys(manual)])].sort()
   return dates.map(date => {
-    const evs = byDay[date] || []
+    const evs = withCheckouts(byDay[date] || [], manual[date], dayBounds(date)[1])
     const day = buildDay(evs, { dayEnd: dayBounds(date)[1] })
     day.location = locationOf(evs, day, offices)
-    day.manual = manualSummary(manual[date], day, offices, dayBounds(date)[1])
+    day.manual = manualSummary(manual[date], day, offices, dayBounds(date)[1], Date.now(), byDay[date] || [])
     const flagCount = patternFlags(evs, day).flags.length + (day.manual?.flags.length || 0) // quick checks only (no extra queries)
     return { date, ...day, official: officialTimes(day), flagCount }
   })
@@ -357,12 +436,19 @@ export async function manualBetween(userId, start, end) {
   const byDay = {}
   for (const r of rows) {
     const date = String(r.office_date).slice(0, 10)
-    ;(byDay[date] ||= {})[r.kind] = { at: toMs(r.occurred_at), ip: r.ip,
-      ...(r.lat !== null ? { lat: +r.lat, lon: +r.lon, acc: r.acc } : {}) }
+    ;(byDay[date] ||= { list: [] }).list.push({ kind: r.kind, at: toMs(r.occurred_at), ip: r.ip,
+      ...(r.lat !== null ? { lat: +r.lat, lon: +r.lon, acc: r.acc } : {}) })
+  }
+  // in = the first check-in; out = the last check-out, only while it is the latest (checked in again = day open).
+  for (const d of Object.values(byDay)) {
+    d.list.sort((a, b) => a.at - b.at)
+    d.in = d.list.find(x => x.kind === 'in')
+    const last = d.list[d.list.length - 1]
+    d.out = last?.kind === 'out' ? last : undefined
   }
   return byDay
 }
-export function manualSummary(m, day, offices, dayEnd, now = Date.now()) {
+export function manualSummary(m, day, offices, dayEnd, now = Date.now(), rawEvents = null) {
   if (!m) return null
   const point = p => p && { at: iso(p.at), ip: normIp(p.ip) || null, ...(p.lat !== undefined ? { lat: p.lat, lon: p.lon, acc: p.acc } : {}), ...placeOf(p.ip, null, offices) }
   const deskIn = day.firstIn ? Date.parse(day.firstIn) : null
@@ -382,7 +468,9 @@ export function manualSummary(m, day, offices, dayEnd, now = Date.now()) {
     flags.push({ code: 'checkin_gap', text: `Checked in on the phone at ${clock(m.in.at)}, PC started at ${clock(deskIn)}: ${beforeDesk} min checked in, not at desk.` })
   }
   // The PC kept working after the phone check-out (laptop left on, worked on, or used by someone else).
-  const lastPc = day.lastOut ? Date.parse(day.lastOut) : null
+  // Raw agent activity (before the pause), so PC use after the check-out is still seen and flagged.
+  const alive = (rawEvents || []).filter(e => ['heartbeat', 'unlock', 'idle_end', 'resume', 'agent_start'].includes(e.type)).map(e => e.at)
+  const lastPc = alive.length ? Math.max(...alive) : (day.lastOut ? Date.parse(day.lastOut) : null)
   const pcAfterOut = m.out && lastPc ? Math.round((lastPc - m.out.at) / MIN) : 0
   if (pcAfterOut >= checkinGapFlagMinutes) {
     flags.push({ code: 'pc_after_checkout', text: `Checked out on the phone at ${clock(m.out.at)}, but the PC was active until ${clock(lastPc)} (${pcAfterOut} min later).` })

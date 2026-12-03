@@ -4,7 +4,8 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
 import ExcelJS from 'exceljs'
-import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour } from '../attendance.js'
+import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit } from '../attendance.js'
+import { stopAllTimers } from '../allotTimer.js'
 import config from '../config.js'
 
 const r = Router()
@@ -25,8 +26,11 @@ r.use((req, res, next) => req.user.role === 'client' ? res.status(403).json({ er
 // Today's state for me: when I checked in / out, if at all.
 r.get('/checkin', async (req, res) => {
   if (!tracked(req.user.role)) return res.json({ tracked: false })
-  const rows = await query('SELECT kind, occurred_at AS at FROM manual_checkins WHERE user_id = ? AND office_date = ?', [req.user.id, today()])
-  const at = k => { const x = rows.find(r => r.kind === k); return x ? new Date(x.at.replace(' ', 'T') + 'Z').toISOString() : null }
+  const rows = await query('SELECT kind, occurred_at AS at FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at, id', [req.user.id, today()])
+  const isoAt = x => x ? new Date(x.at.replace(' ', 'T') + 'Z').toISOString() : null
+  // in = first check-in; out = last check-out while it is the latest (after checking in again the day is open).
+  const last = rows[rows.length - 1]
+  const at = k => k === 'in' ? isoAt(rows.find(r => r.kind === 'in')) : isoAt(last?.kind === 'out' ? last : null)
   // For the phone check-in screen: shift, where this request comes from (office network or not), today's totals.
   const d = await dayFor(req.user.id, today())
   const here = placeOf(req.ip, null, await officeNetworks())
@@ -48,19 +52,38 @@ r.post('/checkin', async (req, res) => {
     acc: z.number().min(0).max(100000).optional(),
   }).parse(req.body)
   const date = today()
-  const [mine] = await query('SELECT kind FROM manual_checkins WHERE user_id = ? AND office_date = ? AND kind = ?', [req.user.id, date, 'in'])
-  // Check-out is optional and works if the day started anywhere: a phone check-in or the PC agent.
-  if (b.kind === 'out' && !mine && !(await dayFor(req.user.id, date)).firstIn) return res.status(400).json({ error: 'Your day has not started yet: check in or turn on your PC first.' })
-  if (b.kind === 'in' && mine) return res.status(400).json({ error: 'You have already checked in today.' })
+  const rows = await query('SELECT id, kind FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at, id', [req.user.id, date])
+  const last = rows[rows.length - 1]
+  const checkedIn = rows.some(r => r.kind === 'in')
+  // Check-out works if the day started anywhere (phone check-in or the PC agent). It pauses working hours
+  // until the next check-in; check in again after a check-out to resume.
+  if (b.kind === 'out' && !checkedIn && !(await dayFor(req.user.id, date)).firstIn) return res.status(400).json({ error: 'Your day has not started yet: check in or turn on your PC first.' })
+  if (b.kind === 'in' && last?.kind === 'in') return res.status(400).json({ error: 'You are already checked in.' })
   const now = new Date().toISOString().slice(0, 23).replace('T', ' ')
   const hasGps = b.lat !== undefined && b.lon !== undefined
   const vals = [req.user.id, date, b.kind, now, String(req.ip || '').slice(0, 45), hasGps ? b.lat : null, hasGps ? b.lon : null,
     hasGps && b.acc !== undefined ? Math.round(b.acc) : null, String(req.get('user-agent') || '').slice(0, 255)]
-  await query(
-    `INSERT INTO manual_checkins (user_id, office_date, kind, occurred_at, ip, lat, lon, acc, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE occurred_at = VALUES(occurred_at), ip = VALUES(ip), lat = VALUES(lat), lon = VALUES(lon), acc = VALUES(acc), device = VALUES(device)`, vals)
+  // Two check-outs in a row: the later one moves the check-out to now (the latest counts). Otherwise a new row.
+  if (b.kind === 'out' && last?.kind === 'out') {
+    await query('UPDATE manual_checkins SET occurred_at = ?, ip = ?, lat = ?, lon = ?, acc = ?, device = ? WHERE id = ?', [...vals.slice(3), last.id])
+  } else {
+    await query('INSERT INTO manual_checkins (user_id, office_date, kind, occurred_at, ip, lat, lon, acc, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', vals)
+  }
   await audit({ query }, req, b.kind === 'in' ? 'manual_check_in' : 'manual_check_out', 'user', req.user.id, { gps: hasGps })
-  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString() })
+  // Checking out stops any still-running project/ticket timers, so time stops counting when they leave.
+  let stopped = 0
+  if (b.kind === 'out') { try { stopped = await stopAllTimers({ query }, req.user.id, 'Stopped automatically: checked out') } catch { /* best effort */ } }
+  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped })
+})
+
+// Undo an accidental check-out: removes my latest check-out, only within 2 minutes and only if nothing came after it.
+r.delete('/checkin/out', async (req, res) => {
+  const [last] = await query('SELECT id, kind, occurred_at FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at DESC, id DESC LIMIT 1', [req.user.id, today()])
+  if (!last || last.kind !== 'out') return res.status(400).json({ error: 'There is no check-out to undo.' })
+  if (Date.now() - Date.parse(String(last.occurred_at).replace(' ', 'T') + 'Z') > 2 * 60 * 1000) return res.status(400).json({ error: 'Too late to undo. Check in again instead.' })
+  await query('DELETE FROM manual_checkins WHERE id = ?', [last.id])
+  await audit({ query }, req, 'manual_check_out_undo', 'user', req.user.id, {})
+  res.json({ ok: true })
 })
 
 // One person's day. Default: me, today.
@@ -73,8 +96,10 @@ r.get('/day', async (req, res) => {
   const [person] = await query(`SELECT id, name, role FROM users WHERE id = ? AND ${IN_TRACKED}`, [userId, ...TRACKED])
   if (!person) return res.status(404).json({ error: 'Attendance is not tracked for this person.' })
   const devices = await query(
-    'SELECT name, platform, agent_version AS version, last_seen_at AS lastSeen FROM agent_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC', [userId])
-  res.json({ date, today: today(), person, devices, day: await dayFor(userId, date) })
+    'SELECT name, platform, agent_version AS version, last_seen_at AS lastSeen, uninstalled_at AS uninstalledAt FROM agent_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC', [userId])
+  const day = await dayFor(userId, date)
+  day.projects = await projectSplit(userId, date) // the per-project split that sits beside the working hours
+  res.json({ date, today: today(), person, devices, day })
 })
 
 // Everyone on the team (not clients) with their day totals and status right now.

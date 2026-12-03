@@ -16,6 +16,7 @@
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@huggingface/transformers": "^4.3.2",
+    "@simplewebauthn/server": "^14.1.0",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
     "dotenv": "^18.0.10",

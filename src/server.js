@@ -7,6 +7,7 @@ import multer from 'multer'
 import config from './config.js'
 import { requireAppHeader, requireAuth } from './middleware/auth.js'
 import authRoutes from './routes/auth.js'
+import webauthnRoutes from './routes/webauthn.js'
 import agentRoutes from './routes/agent.js'
 import attendanceRoutes from './routes/attendance.js'
 import pushRoutes from './routes/push.js'
@@ -41,6 +42,7 @@ app.use('/api/uploads', express.static(config.uploadDir))
 app.use('/api', requireAppHeader)
 
 // Login/logout is owned by a colleague; masters require a signed-in session.
+app.use('/api/auth/fingerprint', webauthnRoutes)
 app.use('/api/auth', authRoutes)
 app.use('/api/roles', requireAuth, roleRoutes)
 app.use('/api/permissions', requireAuth, permissionRoutes)
