@@ -6,8 +6,8 @@ import bcrypt from 'bcryptjs'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { query, transaction, audit } from '../db.js'
-import { dayFor, today } from '../attendance.js'
-import { allotState, closeOpen } from '../allotTimer.js'
+import { dayFor, today, projectSplit } from '../attendance.js'
+import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../allotTimer.js'
 import config from '../config.js'
 
 const r = Router()
@@ -119,7 +119,9 @@ r.get('/rules', requireDevice, async (req, res) => {
 r.get('/today', requireDevice, async (req, res) => {
   const d = await dayFor(req.device.user_id, today())
   res.json({ status: d.status, firstIn: d.firstIn, place: d.location?.in?.label || d.location?.in?.place || null, workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes,
-    awayWorkMinutes: d.awayWorkMinutes, idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces, at: new Date().toISOString() })
+    awayWorkMinutes: d.awayWorkMinutes, idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces,
+    officeDayMinutes: d.officeDayMinutes, remainingMinutes: d.remainingMinutes, projects: await projectSplit(req.device.user_id, today()),
+    at: new Date().toISOString() })
 })
 
 r.get('/me', requireDevice, (req, res) =>
@@ -234,6 +236,19 @@ r.post('/events', requireDevice, async (req, res) => {
   const types = new Set(events.map(e => e.type))
   if (types.has('agent_start') || types.has('agent_installed')) await query('UPDATE agent_devices SET uninstalled_at = NULL WHERE id = ?', [req.device.id])
   else if (types.has('agent_uninstall')) await query('UPDATE agent_devices SET uninstalled_at = UTC_TIMESTAMP() WHERE id = ? AND uninstalled_at IS NULL', [req.device.id])
+  // Auto check-out: the PC shut down or the agent was removed → stop any still-running project/ticket timers.
+  if (types.has('shutdown') || types.has('agent_uninstall')) {
+    try { await stopAllTimers({ query }, req.device.user_id, types.has('agent_uninstall') ? 'Stopped automatically: agent uninstalled' : 'Stopped automatically: computer shut down') } catch { /* best effort; don't fail the event batch */ }
+  } else {
+    // Keep task/ticket time tallying with working hours: pause the running timer when the person goes idle /
+    // locks / sleeps, and resume it when they are back. Only the net latest transition in the batch matters.
+    const AWAY = ['idle_start', 'lock', 'suspend'], BACK = ['idle_end', 'unlock', 'resume']
+    const pres = rows.filter(e => AWAY.includes(e.type) || BACK.includes(e.type))
+      .sort((a, b) => new Date(a.at) - new Date(b.at)).pop()
+    if (pres) {
+      try { await (AWAY.includes(pres.type) ? pauseIdle : resumeIdle)({ query }, req.device.user_id) } catch { /* best effort */ }
+    }
+  }
   // Every event the agent sent is confirmed, so it can drop them from its queue (future-dated ones are dropped too).
   res.json({ accepted: events.map(e => e.id), stored: rows.length })
 })

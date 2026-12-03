@@ -42,4 +42,63 @@ export async function resumeAfterTicket(db, uid, ticketNo, why = 'stopped') {
   return rows.length
 }
 
+// Auto check-out (PC shut down, manual check-out, or a future end-of-day job): stop every running timer this
+// person has — project timers and ticket timers — so time doesn't keep counting after they've left.
+// Returns how many timers were stopped.
+export async function stopAllTimers(db, uid, note) {
+  const projs = await db.query('SELECT DISTINCT allotment_id, project_id FROM allot_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])
+  for (const p of projs) {
+    await closeOpen(db, 'allotment_id = ? AND project_id = ? AND user_id = ?', [p.allotment_id, p.project_id, uid])
+    await db.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, action, auto, note) VALUES (?, ?, ?, 'stop', 1, ?)",
+      [p.allotment_id, p.project_id, uid, note])
+  }
+  const tix = await db.query('SELECT DISTINCT ticket_id FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])
+  for (const t of tix) {
+    await db.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE user_id = ? AND ticket_id = ? AND ended_at IS NULL', [uid, t.ticket_id])
+    await db.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [t.ticket_id, uid, note])
+  }
+  return projs.length + tix.length
+}
+
+// ---- Auto-pause on idle / break, so task & ticket time tally with the presence-based working hours ----
+// When the agent reports the person went idle / locked / asleep, pause whatever timer is running (only one
+// runs at a time). When they are back, resume the timer that THIS paused — not ticket- or manually-paused ones.
+const AWAY_PAUSE = 'Paused automatically: idle or away from the desk'
+const AWAY_RESUME = 'Resumed automatically: back to work'
+
+export async function pauseIdle(db, uid) {
+  let n = 0
+  for (const p of await db.query('SELECT DISTINCT allotment_id, project_id FROM allot_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])) {
+    await closeOpen(db, 'allotment_id = ? AND project_id = ? AND user_id = ?', [p.allotment_id, p.project_id, uid])
+    await db.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, action, auto, note) VALUES (?, ?, ?, 'pause', 1, ?)", [p.allotment_id, p.project_id, uid, AWAY_PAUSE]); n++
+  }
+  for (const t of await db.query('SELECT DISTINCT ticket_id FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])) {
+    await db.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE user_id = ? AND ticket_id = ? AND ended_at IS NULL', [uid, t.ticket_id])
+    await db.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'pause', ?)", [t.ticket_id, uid, AWAY_PAUSE]); n++
+  }
+  return n
+}
+
+export async function resumeIdle(db, uid) {
+  let n = 0
+  const [busy] = await db.query('SELECT 1 FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL LIMIT 1', [uid])
+  // Projects whose latest event is an away-pause (and no ticket now running) resume.
+  if (!busy) for (const p of await db.query(
+    `SELECT ev.allotment_id, ev.project_id FROM allot_time_events ev
+      WHERE ev.user_id = ? AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND user_id = ev.user_id)
+        AND ev.action = 'pause' AND ev.auto = 1 AND ev.note = ?`, [uid, AWAY_PAUSE])) {
+    await db.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, started_at) VALUES (?, ?, ?, NOW())', [p.allotment_id, p.project_id, uid])
+    await db.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, action, auto, note) VALUES (?, ?, ?, 'resume', 1, ?)", [p.allotment_id, p.project_id, uid, AWAY_RESUME]); n++
+  }
+  // Tickets whose latest event is an away-pause resume.
+  for (const t of await db.query(
+    `SELECT ev.ticket_id FROM ticket_time_events ev
+      WHERE ev.user_id = ? AND ev.id = (SELECT MAX(id) FROM ticket_time_events WHERE ticket_id = ev.ticket_id AND user_id = ev.user_id AND action <> 'manual')
+        AND ev.action = 'pause' AND ev.note = ?`, [uid, AWAY_PAUSE])) {
+    await db.query('INSERT INTO ticket_time_logs (ticket_id, user_id, started_at, source) VALUES (?, ?, NOW(), "timer")', [t.ticket_id, uid])
+    await db.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'resume', ?)", [t.ticket_id, uid, AWAY_RESUME]); n++
+  }
+  return n
+}
+
 export { closeOpen }
