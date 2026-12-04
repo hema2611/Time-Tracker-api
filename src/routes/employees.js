@@ -34,7 +34,7 @@ r.get('/directory', async (req, res) => {
 // Everything below is the Employee master itself: admin only.
 r.use(requireAuth, requireRole('admin'))
 
-if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(config.uploadDir, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(config.uploadDir, { recursive: true })
 
 const upload = multer({
   storage: multer.memoryStorage(),

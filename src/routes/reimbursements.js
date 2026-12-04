@@ -17,7 +17,7 @@ const r = Router()
 
 // Bills are private: kept outside the public uploads folder and served only through this route.
 const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'reimbursements')
-if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(DIR, { recursive: true })
 
 const MAX_FILES = 10
 const MAX_MB = 2

@@ -9,3 +9,6 @@ private_uploads/
 logs/
 
 .cache/
+
+.vercel
+.env*

@@ -34,7 +34,7 @@ const inList = (ids, col = 'id') => `${col} IN (${ids.map(() => '?').join(',')})
 
 // ---------- attachments ----------
 const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'tickets')
-if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(DIR, { recursive: true })
 const MAX_FILES = 10, MAX_MB = 2
 const ALLOWED = /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|text\/csv)$/
 const upload = multer({
@@ -52,7 +52,7 @@ const dropFiles = files => (files || []).forEach(f => { if (f?.path) fs.rm(f.pat
 // ---------- voice notes ----------
 // The spoken audio behind the auto-translated ticket details. Stored privately, hidden from clients.
 const VOICE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_voice')
-if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(VOICE_DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(VOICE_DIR, { recursive: true })
 // Accept a generous number of voice parts (an older client may send several); we keep only the first.
 const MAX_VOICE = 50, MAX_VOICE_MB = 10
 const VOICE_ALLOWED = /^audio\//
@@ -91,7 +91,7 @@ const receiveOneVoice = (req, res, next) => uploadOneVoice.single('voice')(req, 
 
 // ---------- new-work timeline ----------
 const TIMELINE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_timeline')
-if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(TIMELINE_DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(TIMELINE_DIR, { recursive: true })
 const uploadTimeline = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_MB * 1024 * 1024, files: 1 },
