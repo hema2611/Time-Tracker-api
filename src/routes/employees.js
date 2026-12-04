@@ -13,6 +13,7 @@ import { requireAuth, requireRole } from '../middleware/auth.js'
 import config from '../config.js'
 import { requirePerm } from '../middleware/permissions.js'
 import { setPin, mailPin } from '../pin.js'
+import { saveUpload } from '../storage.js'
 
 const r = Router()
 
@@ -33,14 +34,10 @@ r.get('/directory', async (req, res) => {
 // Everything below is the Employee master itself: admin only.
 r.use(requireAuth, requireRole('admin'))
 
-fs.mkdirSync(config.uploadDir, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(config.uploadDir, { recursive: true })
 
-const storage = multer.diskStorage({
-  destination: config.uploadDir,
-  filename: (req, file, cb) => cb(null, `emp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${path.extname(file.originalname).toLowerCase()}`),
-})
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 2 * 1024 * 1024 }, // 2 MB
   fileFilter: (req, file, cb) =>
     /^image\/(png|jpe?g|webp|gif)$/.test(file.mimetype) ? cb(null, true) : cb(Object.assign(new Error('Please upload an image (PNG, JPG, WEBP or GIF).'), { status: 400 })),
@@ -89,9 +86,10 @@ const empSchema = z.object({
 const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'is_admin', 'bank_name', 'account_no', 'ifsc', 'branch_name']
 
 // Photo upload -> returns the stored filename, which the form then saves on the employee.
-r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), (req, res) => {
+r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file received.' })
-  res.status(201).json({ photo: req.file.filename })
+  const stored = await saveUpload({ dir: config.uploadDir, folder: 'employees', prefix: 'emp', ext: path.extname(req.file.originalname).toLowerCase(), buffer: req.file.buffer, mimetype: req.file.mimetype })
+  res.status(201).json({ photo: stored })
 })
 
 r.get('/', requirePerm('employees', 'view'), async (req, res) => {

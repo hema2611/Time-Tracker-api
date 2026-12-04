@@ -11,22 +11,20 @@ import crypto from 'node:crypto'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
+import { saveUpload, isRemote } from '../storage.js'
 
 const r = Router()
 
 // Bills are private: kept outside the public uploads folder and served only through this route.
 const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'reimbursements')
-fs.mkdirSync(DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(DIR, { recursive: true })
 
 const MAX_FILES = 10
 const MAX_MB = 2
 const ALLOWED = /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf)$/
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: DIR,
-    filename: (req, file, cb) => cb(null, `rb_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(file.originalname).toLowerCase().slice(0, 10)}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_MB * 1024 * 1024, files: MAX_FILES },
   fileFilter: (req, file, cb) => ALLOWED.test(file.mimetype)
     ? cb(null, true)
@@ -41,7 +39,7 @@ const receive = (req, res, next) => upload.array('files', MAX_FILES)(req, res, e
     : err.message
   next(Object.assign(new Error(msg), { status: 400 }))
 })
-const removeUploaded = files => (files || []).forEach(f => fs.rm(f.path, { force: true }, () => {}))
+const removeUploaded = files => (files || []).forEach(f => { if (f?.path) fs.rm(f.path, { force: true }, () => {}) })
 
 const claim = z.object({
   title: z.string().trim().min(1, 'Title is required.').max(160),
@@ -106,8 +104,9 @@ r.post('/', requirePerm('reimbursements', 'create'), receive, async (req, res) =
       const { insertId } = await tx.query('INSERT INTO reimbursements (user_id, title, description, amount) VALUES (?, ?, ?, ?)',
         [req.user.id, b.title, b.description, b.amount])
       for (const f of req.files) {
+        const stored = await saveUpload({ dir: DIR, folder: 'reimbursements', prefix: 'rb', ext: path.extname(f.originalname).toLowerCase().slice(0, 10), buffer: f.buffer, mimetype: f.mimetype })
         await tx.query('INSERT INTO reimbursement_files (reimbursement_id, stored_name, original_name, mime_type, size_bytes) VALUES (?, ?, ?, ?, ?)',
-          [insertId, f.filename, f.originalname.slice(0, 255), f.mimetype, f.size])
+          [insertId, stored, f.originalname.slice(0, 255), f.mimetype, f.size])
       }
       return insertId
     })
@@ -120,6 +119,7 @@ r.get('/files/:fileId', requirePerm('reimbursements', 'view'), async (req, res) 
   const [f] = await query(
     `SELECT f.*, x.user_id FROM reimbursement_files f JOIN reimbursements x ON x.id = f.reimbursement_id WHERE f.id = ?`, [req.params.fileId])
   if (!f || (f.user_id !== req.user.id && !isEditor(req))) return res.status(404).json({ error: 'File not found.' })
+  if (isRemote(f.stored_name)) return res.redirect(f.stored_name)
   const file = path.join(DIR, path.basename(f.stored_name))
   if (!fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
   res.setHeader('Content-Type', f.mime_type)

@@ -17,6 +17,7 @@ import { pauseForTicket, resumeAfterTicket, stopAllTimers } from '../allotTimer.
 import { transcribe } from '../speech.js'
 import { aiGenerate } from '../aiHelper.js'
 import { mailNewWorkApproval, mailTicketAssigned } from '../ticketMail.js'
+import { saveUpload, removeUpload, isRemote } from '../storage.js'
 
 const r = Router()
 
@@ -33,14 +34,11 @@ const inList = (ids, col = 'id') => `${col} IN (${ids.map(() => '?').join(',')})
 
 // ---------- attachments ----------
 const DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'tickets')
-fs.mkdirSync(DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(DIR, { recursive: true })
 const MAX_FILES = 10, MAX_MB = 2
 const ALLOWED = /^(image\/(png|jpe?g|webp|gif|heic|heif)|application\/pdf|application\/vnd\.ms-excel|application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet|text\/csv)$/
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: DIR,
-    filename: (req, f, cb) => cb(null, `tk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname).toLowerCase().slice(0, 10)}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_MB * 1024 * 1024, files: MAX_FILES },
   fileFilter: (req, f, cb) => ALLOWED.test(f.mimetype) ? cb(null, true) : cb(fail(400, `“${f.originalname}” is not an image, PDF or Excel file.`)),
 })
@@ -49,24 +47,19 @@ const receive = (req, res, next) => upload.array('files', MAX_FILES)(req, res, e
   next(fail(400, err.code === 'LIMIT_FILE_SIZE' ? `Each file must be ${MAX_MB} MB or smaller.`
     : ['LIMIT_FILE_COUNT', 'LIMIT_UNEXPECTED_FILE'].includes(err.code) ? `You can attach up to ${MAX_FILES} files at a time.` : err.message))
 })
-const dropFiles = files => (files || []).forEach(f => fs.rm(f.path, { force: true }, () => {}))
+const dropFiles = files => (files || []).forEach(f => { if (f?.path) fs.rm(f.path, { force: true }, () => {}) })
 
 // ---------- voice notes ----------
 // The spoken audio behind the auto-translated ticket details. Stored privately, hidden from clients.
 const VOICE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_voice')
-fs.mkdirSync(VOICE_DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(VOICE_DIR, { recursive: true })
 // Accept a generous number of voice parts (an older client may send several); we keep only the first.
 const MAX_VOICE = 50, MAX_VOICE_MB = 10
 const VOICE_ALLOWED = /^audio\//
 const voiceExt = m => /mp4|m4a|aac/.test(m) ? '.m4a' : /ogg/.test(m) ? '.ogg' : /mpeg|mp3/.test(m) ? '.mp3' : /wav/.test(m) ? '.wav' : '.webm'
 // Create accepts attachment files (field "files") and voice recordings (field "voice") together.
 const uploadCreate = multer({
-  storage: multer.diskStorage({
-    destination: (req, f, cb) => cb(null, f.fieldname === 'voice' ? VOICE_DIR : DIR),
-    filename: (req, f, cb) => f.fieldname === 'voice'
-      ? cb(null, `vn_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${voiceExt(f.mimetype)}`)
-      : cb(null, `tk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname).toLowerCase().slice(0, 10)}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_VOICE_MB * 1024 * 1024, files: MAX_FILES + MAX_VOICE },
   fileFilter: (req, f, cb) => f.fieldname === 'voice'
     ? (VOICE_ALLOWED.test(f.mimetype) ? cb(null, true) : cb(null, false))
@@ -81,17 +74,15 @@ const receiveCreate = (req, res, next) => uploadCreate.fields([{ name: 'files', 
 })
 async function addVoiceNotes(tx, ticketId, userId, files) {
   for (const f of files || []) {
+    const stored = await saveUpload({ dir: VOICE_DIR, folder: 'ticket_voice', prefix: 'vn', ext: voiceExt(f.mimetype), buffer: f.buffer, mimetype: f.mimetype })
     await tx.query('INSERT INTO ticket_voice_notes (ticket_id, stored_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?)',
-      [ticketId, f.filename, f.mimetype, f.size, userId])
+      [ticketId, stored, f.mimetype, f.size, userId])
   }
 }
-const dropVoice = files => (files || []).forEach(f => fs.rm(f.path, { force: true }, () => {}))
+const dropVoice = files => (files || []).forEach(f => { if (f?.path) fs.rm(f.path, { force: true }, () => {}) })
 // One voice recording, stored to disk — used when a client raises a change on a delivered ticket.
 const uploadOneVoice = multer({
-  storage: multer.diskStorage({
-    destination: VOICE_DIR,
-    filename: (req, f, cb) => cb(null, `vn_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${voiceExt(f.mimetype)}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_VOICE_MB * 1024 * 1024, files: 1 },
   fileFilter: (req, f, cb) => VOICE_ALLOWED.test(f.mimetype) ? cb(null, true) : cb(null, false),
 })
@@ -100,12 +91,9 @@ const receiveOneVoice = (req, res, next) => uploadOneVoice.single('voice')(req, 
 
 // ---------- new-work timeline ----------
 const TIMELINE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_timeline')
-fs.mkdirSync(TIMELINE_DIR, { recursive: true })
+if (!process.env.BLOB_READ_WRITE_TOKEN) fs.mkdirSync(TIMELINE_DIR, { recursive: true })
 const uploadTimeline = multer({
-  storage: multer.diskStorage({
-    destination: TIMELINE_DIR,
-    filename: (req, f, cb) => cb(null, `tl_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname).toLowerCase().slice(0, 10)}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: MAX_MB * 1024 * 1024, files: 1 },
   fileFilter: (req, f, cb) => ALLOWED.test(f.mimetype) ? cb(null, true) : cb(fail(400, `“${f.originalname}” is not an image, PDF or Excel file.`)),
 })
@@ -123,8 +111,9 @@ const linksField = z.preprocess(v => {
 
 async function addAttachments(tx, ticketId, userId, files, links) {
   for (const f of files || []) {
+    const stored = await saveUpload({ dir: DIR, folder: 'tickets', prefix: 'tk', ext: path.extname(f.originalname).toLowerCase().slice(0, 10), buffer: f.buffer, mimetype: f.mimetype })
     await tx.query('INSERT INTO ticket_attachments (ticket_id, kind, stored_name, original_name, mime_type, size_bytes, uploaded_by) VALUES (?, "file", ?, ?, ?, ?, ?)',
-      [ticketId, f.filename, f.originalname.slice(0, 255), f.mimetype, f.size, userId])
+      [ticketId, stored, f.originalname.slice(0, 255), f.mimetype, f.size, userId])
   }
   for (const u of links || []) await tx.query('INSERT INTO ticket_attachments (ticket_id, kind, url, uploaded_by) VALUES (?, "link", ?, ?)', [ticketId, u, userId])
 }
@@ -577,12 +566,15 @@ r.post('/:id/client-change', requirePerm('tickets', 'view'), receiveOneVoice, as
         await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status] || t.status} → Open (client: changes needed)`)
       }
       if (note) await tx.query("INSERT INTO ticket_comments (ticket_id, user_id, body, source) VALUES (?, ?, ?, 'comment')", [t.id, req.user.id, note])
-      if (req.file) await tx.query('INSERT INTO ticket_voice_notes (ticket_id, stored_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?)',
-        [t.id, req.file.filename, req.file.mimetype, req.file.size, req.user.id])
+      if (req.file) {
+        const stored = await saveUpload({ dir: VOICE_DIR, folder: 'ticket_voice', prefix: 'vn', ext: voiceExt(req.file.mimetype), buffer: req.file.buffer, mimetype: req.file.mimetype })
+        await tx.query('INSERT INTO ticket_voice_notes (ticket_id, stored_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?)',
+          [t.id, stored, req.file.mimetype, req.file.size, req.user.id])
+      }
       await log(tx, t.id, req.user.id, 'client changes', note ? note.slice(0, 120) : 'voice note')
     })
     res.json({ ok: true })
-  } catch (e) { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); throw e }
+  } catch (e) { if (req.file?.path) fs.rm(req.file.path, { force: true }, () => {}); throw e }
 })
 
 // Soft delete: the ticket and all its records stay in the database (every logged second is kept and
@@ -621,7 +613,7 @@ r.delete('/:id/attachments/:aid', requirePerm('tickets', 'view'), async (req, re
   if (!a) throw fail(404, 'Attachment not found.')
   if (!perms(req).edit && a.uploaded_by !== req.user.id) throw fail(403, 'Only the person who added it or an editor can remove it.')
   await query('DELETE FROM ticket_attachments WHERE id = ?', [a.id])
-  if (a.stored_name) fs.rm(path.join(DIR, path.basename(a.stored_name)), { force: true }, () => {})
+  if (a.stored_name) await removeUpload(DIR, a.stored_name)
   await log({ query }, a.ticket_id, req.user.id, 'removed attachment', a.original_name || a.url)
   res.json({ ok: true })
 })
@@ -629,8 +621,10 @@ r.delete('/:id/attachments/:aid', requirePerm('tickets', 'view'), async (req, re
 r.get('/files/:aid', requirePerm('tickets', 'view'), async (req, res) => {
   const [a] = await query("SELECT * FROM ticket_attachments WHERE id = ? AND kind = 'file'", [req.params.aid])
   if (a) await getTicket(a.ticket_id, req) // only people who can see the ticket get its files
-  const file = a && path.join(DIR, path.basename(a.stored_name))
-  if (!a || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
+  if (!a) return res.status(404).json({ error: 'File not found.' })
+  if (isRemote(a.stored_name)) return res.redirect(a.stored_name) // stored in Blob
+  const file = path.join(DIR, path.basename(a.stored_name))
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
   res.setHeader('Content-Type', a.mime_type)
   res.setHeader('Content-Disposition', `${req.query.download || !/^(image\/|application\/pdf)/.test(a.mime_type) ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(a.original_name)}`)
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -642,8 +636,10 @@ r.get('/voice-notes/:vid', requirePerm('tickets', 'view'), async (req, res) => {
   noClient(req)
   const [v] = await query('SELECT * FROM ticket_voice_notes WHERE id = ?', [req.params.vid])
   if (v) await getTicket(v.ticket_id, req) // only people who can see the ticket get its recordings
-  const file = v && path.join(VOICE_DIR, path.basename(v.stored_name))
-  if (!v || !fs.existsSync(file)) return res.status(404).json({ error: 'Recording not found.' })
+  if (!v) return res.status(404).json({ error: 'Recording not found.' })
+  if (isRemote(v.stored_name)) return res.redirect(v.stored_name)
+  const file = path.join(VOICE_DIR, path.basename(v.stored_name))
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Recording not found.' })
   res.setHeader('Content-Type', v.mime_type || 'audio/webm')
   res.setHeader('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(`voice-${v.id}${path.extname(v.stored_name)}`)}`)
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -677,14 +673,15 @@ r.post('/:id/timeline', requirePerm('tickets', 'view'), receiveTimeline, async (
     if (!isAdmin(req)) throw fail(403, 'Only an admin can add timeline entries.')
     const t = await getTicket(req.params.id, req)
     if (req.file) {
+      const stored = await saveUpload({ dir: TIMELINE_DIR, folder: 'ticket_timeline', prefix: 'tl', ext: path.extname(req.file.originalname).toLowerCase().slice(0, 10), buffer: req.file.buffer, mimetype: req.file.mimetype })
       await query('INSERT INTO ticket_timeline (ticket_id, kind, stored_name, original_name, mime_type, size_bytes, created_by) VALUES (?, "file", ?, ?, ?, ?, ?)',
-        [t.id, req.file.filename, req.file.originalname.slice(0, 255), req.file.mimetype, req.file.size, req.user.id])
+        [t.id, stored, req.file.originalname.slice(0, 255), req.file.mimetype, req.file.size, req.user.id])
     } else {
       const b = z.object({ work: z.string().trim().min(1, 'Describe the work.').max(500), minutes: z.coerce.number().int().min(0).max(100000).default(0) }).parse(req.body)
       await query('INSERT INTO ticket_timeline (ticket_id, kind, work, minutes, created_by) VALUES (?, "manual", ?, ?, ?)', [t.id, b.work, b.minutes, req.user.id])
     }
     res.status(201).json({ ok: true })
-  } catch (e) { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); throw e }
+  } catch (e) { if (req.file?.path) fs.rm(req.file.path, { force: true }, () => {}); throw e }
 })
 
 r.delete('/:id/timeline/:tid', requirePerm('tickets', 'view'), async (req, res) => {
@@ -693,7 +690,7 @@ r.delete('/:id/timeline/:tid', requirePerm('tickets', 'view'), async (req, res) 
   const [e] = await query('SELECT * FROM ticket_timeline WHERE id = ? AND ticket_id = ?', [req.params.tid, req.params.id])
   if (!e) throw fail(404, 'Timeline entry not found.')
   await query('DELETE FROM ticket_timeline WHERE id = ?', [e.id])
-  if (e.stored_name) fs.rm(path.join(TIMELINE_DIR, path.basename(e.stored_name)), { force: true }, () => {})
+  if (e.stored_name) await removeUpload(TIMELINE_DIR, e.stored_name)
   res.json({ ok: true })
 })
 
@@ -702,8 +699,10 @@ r.get('/timeline-files/:tid', requirePerm('tickets', 'view'), async (req, res) =
   noClient(req)
   const [e] = await query("SELECT * FROM ticket_timeline WHERE id = ? AND kind = 'file'", [req.params.tid])
   if (e) await getTicket(e.ticket_id, req)
-  const file = e && path.join(TIMELINE_DIR, path.basename(e.stored_name))
-  if (!e || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
+  if (!e) return res.status(404).json({ error: 'File not found.' })
+  if (isRemote(e.stored_name)) return res.redirect(e.stored_name)
+  const file = path.join(TIMELINE_DIR, path.basename(e.stored_name))
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
   res.setHeader('Content-Type', e.mime_type)
   res.setHeader('Content-Disposition', `${req.query.download || !/^(image\/|application\/pdf)/.test(e.mime_type) ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(e.original_name)}`)
   res.setHeader('X-Content-Type-Options', 'nosniff')

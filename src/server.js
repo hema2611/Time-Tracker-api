@@ -37,6 +37,14 @@ app.use('/api/agent', agentRoutes)
 
 app.get('/api/health', (req, res) => res.json({ ok: true }))
 
+// Scheduler hook (Vercel Cron) to close timers left running across days — no app header / session.
+// Protect with CRON_SECRET when set: Vercel Cron sends "Authorization: Bearer <CRON_SECRET>".
+app.get('/api/internal/close-stale-timers', async (req, res) => {
+  const secret = process.env.CRON_SECRET
+  if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
+  try { await closeStaleTimers(); res.json({ ok: true }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
+})
+
 // Uploaded employee photos (read-only, same origin through the dev proxy).
 app.use('/api/uploads', express.static(config.uploadDir))
 
@@ -79,10 +87,16 @@ ${err.stack || err}
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 
-const server = app.listen(config.port, () => {
-  console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`)
-  import('./speech.js').then(m => m.warmUp())
-  closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
-})
-// Live push to the desktop agents (instant sign-out when an admin logs a computer out).
-import('./agentSockets.js').then(m => m.attach(server))
+// On a normal server we listen and run the background bits. On Vercel (serverless) we only
+// export the app — Vercel invokes it per request, and the stale-timer job runs via Vercel Cron.
+if (!process.env.VERCEL) {
+  const server = app.listen(config.port, () => {
+    console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`)
+    import('./speech.js').then(m => m.warmUp())
+    closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
+  })
+  // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
+  import('./agentSockets.js').then(m => m.attach(server))
+}
+
+export default app
