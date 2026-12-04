@@ -87,7 +87,11 @@ r.get('/', requirePerm('reimbursements', 'view'), async (req, res) => {
 
 // Totals for the signed-in user's own claims.
 r.get('/summary', requirePerm('reimbursements', 'view'), async (req, res) => {
-  const rows = await query('SELECT status, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM reimbursements WHERE user_id = ? GROUP BY status', [req.user.id])
+  // scope=team (admins): totals across everyone's claims; otherwise the caller's own.
+  const team = req.query.scope === 'team' && isAdmin(req)
+  const rows = team
+    ? await query('SELECT status, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM reimbursements GROUP BY status')
+    : await query('SELECT status, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total FROM reimbursements WHERE user_id = ? GROUP BY status', [req.user.id])
   const out = Object.fromEntries(STATUSES.map(k => [k, { n: 0, total: 0 }]))
   for (const x of rows) out[x.status] = { n: Number(x.n), total: Number(x.total) }
   res.json(out)

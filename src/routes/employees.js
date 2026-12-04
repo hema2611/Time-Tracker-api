@@ -74,6 +74,7 @@ const empSchema = z.object({
   join_date: reqDate,
   last_date: dateStr, // optional
   status: z.enum(['active', 'inactive', 'notice_period', 'resigned', 'terminated']).default('active'),
+  is_admin: z.preprocess(v => (v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0), z.literal(0).or(z.literal(1))).default(0),
   // Login: both or neither. Email signs in; access role decides what they can open and whether attendance is tracked.
   email: z.preprocess(v => (v === '' || v == null ? null : String(v).trim().toLowerCase()), z.string().email('Enter a valid email.').max(190).nullable()),
   access_role: z.preprocess(d, z.enum(['admin', 'tl', 'developer', 'designer', 'tester'], { message: 'Select an access role.' }).nullable()),
@@ -85,7 +86,7 @@ const empSchema = z.object({
 })
 
 // access_role is written here; user_id is set by syncLogin (the employee's login) below.
-const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'is_admin', 'bank_name', 'account_no', 'ifsc', 'branch_name']
 
 // Photo upload -> returns the stored filename, which the form then saves on the employee.
 r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), (req, res) => {

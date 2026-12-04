@@ -1,29 +1,60 @@
-// Work Allotment: assign works on projects to employees, grouped by team.
-//   view   = see the work allotted to you
-//   create = assign work (and see what you assigned)
+// Work Allotment: assign works (with priority) on projects to employees.
+// My Tasks: consolidated task + ticket view for non-admins.
+//   view   = see your own tasks / allot yourself
+//   create = allot work (and see what you assigned)
 //   edit   = see, change and remove everyone's allotments
+import { randomBytes } from 'node:crypto'
 import { Router } from 'express'
 import { z } from 'zod'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
-import { allotState, closeOpen } from '../allotTimer.js'
+import { allotState, closeOpen, stopAllTimers } from '../allotTimer.js'
+import { aiGenerate } from '../aiHelper.js'
 
-// Stored times are UTC; "today" and dates are the office's (India by default).
 const off = config.attendance.tzOffsetMinutes
 const TZ = `${off < 0 ? '-' : '+'}${String(Math.floor(Math.abs(off) / 60)).padStart(2, '0')}:${String(Math.abs(off) % 60).padStart(2, '0')}`
 const LOCAL = col => `DATE(CONVERT_TZ(${col}, '+00:00', '${TZ}'))`
 const TODAY = `DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '${TZ}'))`
 
 const r = Router()
-
 export const TEAMS = { website: 'Website Team', application: 'Application Development', both: 'Website & Application', administration: 'Administration' }
 
+const newId = () => randomBytes(3).toString('hex') // 6-char hex, stable per session
+
+// Normalize works from DB (string[] backward compat → {id,text,priority}[])
+const strId = s => { let h = 5381; for (const c of s) h = ((h << 5) + h + c.charCodeAt(0)) >>> 0; return h.toString(36).padStart(6,'0').slice(-6) }
+function normalizeWorks(raw) {
+  let arr = []
+  try { arr = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []) } catch {}
+  return arr.map(w => typeof w === 'string'
+    ? { id: strId(w), text: w, priority: null }
+    : { id: w.id || strId(w.text || ''), text: w.text || '', priority: w.priority || null })
+}
+
+// Serialize works for DB storage, ensuring each has a stable id
+function serializeWorks(arr) {
+  return JSON.stringify(arr.map(w => {
+    if (typeof w === 'string') return { id: strId(w), text: w, priority: null }
+    return { id: w.id || newId(), text: (w.text || '').trim(), priority: w.priority || null }
+  }).filter(w => w.text))
+}
+
+// ---- Schemas ----
+const workInput = z.union([
+  z.string().trim().max(500),
+  z.object({
+    id: z.string().max(36).optional(),
+    text: z.string().trim().max(500).min(1),
+    priority: z.enum(['high', 'medium', 'low']).nullable().optional(),
+  }),
+])
 const item = z.object({
   project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }),
   employee_ids: z.array(z.coerce.number().int().positive()).min(1, 'Pick at least one employee for each project.')
     .transform(a => [...new Set(a)]),
-  works: z.array(z.string().trim().max(500)).transform(a => a.filter(Boolean))
+  works: z.array(workInput)
+    .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
     .refine(a => a.length > 0, 'Enter at least one work for each project.').refine(a => a.length <= 50, 'At most 50 works per project.'),
 })
 const body = z.object({
@@ -32,15 +63,26 @@ const body = z.object({
 }).superRefine((v, ctx) => {
   const seen = new Set()
   v.items.forEach((it, i) => {
-    if (seen.has(it.project_id)) ctx.addIssue({ code: 'custom', path: ['items', i, 'project_id'], message: 'The same project is picked twice. Put all its employees and works in one block.' })
+    if (seen.has(it.project_id)) ctx.addIssue({ code: 'custom', path: ['items', i, 'project_id'], message: 'The same project is picked twice.' })
     seen.add(it.project_id)
   })
 })
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
 const perms = req => req.perms.modules.work_allotment || {}
+const isAdmin = req => req.user?.role === 'admin'
 
-// Projects and active employees to pick from.
+// AI: polish a single EOD point into a clear, correct sentence (optional, toggled on the UI).
+r.post('/polish', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const { text } = z.object({ text: z.string().trim().min(1, 'Nothing to improve.').max(1000) }).parse(req.body)
+  const out = await aiGenerate(
+    `You are an editor for an employee's end-of-day work report. Rewrite the following note as ONE clear, grammatically correct, professional English sentence. Keep the original meaning exactly — do not add, remove or invent any detail. Do not add a trailing period if it is a fragment list item. Output only the corrected text, nothing else.\n\nNote:\n${text}`,
+  )
+  if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
+  res.json({ text: out.replace(/^["'\s]+|["'\s]+$/g, '') })
+})
+
+// ---- Options ----
 r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req, res) => {
   const [projects, employees] = await Promise.all([
     query("SELECT id, name, client_name FROM project_master WHERE status = 'active' ORDER BY name"),
@@ -49,70 +91,289 @@ r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req,
   res.json({ teams: TEAMS, projects, employees })
 })
 
-// List. Everyone sees work allotted to them; creators also see what they assigned; editors see all.
-// scope=mine limits to the signed-in user's own work even for editors.
-// Only admins see other people's data (owner's rule, 2026-12-01).
-const isAdmin = req => req.user?.role === 'admin'
+// ---- List (admin: all allotments; non-admin: forwarded to my-tasks) ----
+const ph = arr => arr.map(() => '?').join(',')
+const serverTodayISO = () => new Date(Date.now() + off * 60000).toISOString().slice(0, 10)
+
+// Build full allotment objects (items, members, works, per-person timeline) from a set of allotment rows.
+// carry=true marks past rows and drops works everyone has already completed (keeps the still-pending ones).
+async function buildAllotments(rows, ctx, { carry = false } = {}) {
+  if (!rows.length) return []
+  const ids = rows.map(a => a.id)
+  const rawItems = await query(
+    `SELECT i.id, i.allotment_id, i.project_id, i.works, p.name AS project_name, p.client_name
+       FROM work_allotment_items i JOIN project_master p ON p.id = i.project_id
+      WHERE i.allotment_id IN (${ph(ids)}) ORDER BY i.id`, ids)
+  if (!rawItems.length) return []
+  const itemIds = rawItems.map(i => i.id)
+  const [members, completions] = await Promise.all([
+    query(`SELECT m.item_id, e.id, e.user_id, e.name, e.emp_no, e.photo FROM work_allotment_members m JOIN employees e ON e.id = m.employee_id
+             WHERE m.item_id IN (${ph(itemIds)}) ORDER BY e.name`, itemIds),
+    query(`SELECT item_id, work_id, employee_id FROM allot_work_completions WHERE item_id IN (${ph(itemIds)})`, itemIds),
+  ])
+  const compBy = new Map() // "item:work" -> Set(employee_id)
+  for (const c of completions) { const key = `${c.item_id}:${c.work_id}`; compBy.set(key, (compBy.get(key) || new Set()).add(c.employee_id)) }
+  const doneByEmp = (itemId, workId, empId) => compBy.get(`${itemId}:${workId}`)?.has(empId) || false
+  const memBy = new Map()
+  for (const m of members) memBy.set(m.item_id, [...(memBy.get(m.item_id) || []), { id: m.id, user_id: m.user_id, name: m.name, emp_no: m.emp_no, photo: m.photo }])
+  const itemBy = new Map()
+  for (const i of rawItems) {
+    const emps = memBy.get(i.id) || []
+    let works = normalizeWorks(i.works).map(w => {
+      const by = [...(compBy.get(`${i.id}:${w.id}`) || [])]
+      return { ...w, completed_by: by, completed: by.length > 0 } // completed = at least one assignee marked it done
+    })
+    if (carry) works = works.filter(w => w.completed_by.length < emps.length) // still pending for at least one person
+    itemBy.set(i.allotment_id, [...(itemBy.get(i.allotment_id) || []), {
+      id: i.id, project_id: i.project_id, project_name: i.project_name, client_name: i.client_name, works, employees: emps,
+    }])
+  }
+  const own = list => list.filter(i => i.employees.some(e => e.id === ctx.myEmp)).map(i => ({ ...i, employees: i.employees.filter(e => e.id === ctx.myEmp) }))
+  const tl = await timelines(ids, ctx.mine ? ctx.userId : null)
+  // Attach each employee's per-task breakdown (seconds + state + completed) for this project.
+  const empTasks = (a, i, e, t) => {
+    let works = i.works
+    if (carry) works = works.filter(w => !doneByEmp(i.id, w.id, e.id)) // only this person's still-pending works
+    return works.map(w => ({
+      id: w.id, text: w.text, priority: w.priority,
+      seconds: t.taskSeconds.get(String(w.id)) || 0,
+      timer: t.taskTimers.get(String(w.id)) || { state: 'idle', auto_paused: false },
+      completed: doneByEmp(i.id, w.id, e.id),
+    }))
+  }
+  const withWork = (a, list) => list.map(i => ({
+    ...i,
+    employees: i.employees.map(e => { const t = tl(a.id, i.project_id, e.user_id); const { taskSeconds, taskTimers, ...rest } = t; return { ...e, ...rest, tasks: empTasks(a, i, e, t) } }),
+  }))
+  return rows.map(a => ({
+    ...a,
+    items: withWork(a, ctx.mine ? own(itemBy.get(a.id) || []) : itemBy.get(a.id) || []),
+    is_today: !!a.is_today, carry_over: carry, allot_date: a.allot_date || null,
+    can_edit: !ctx.mine && !!a.is_today && (!!ctx.p.edit || (!!ctx.p.create && a.created_by === ctx.userId)),
+  })).filter(a => a.items.length && a.items.some(i => i.works.length))
+}
+
 r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
   const p = perms(req)
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [req.user.id])
   const myEmp = me?.id || 0
   const mine = req.query.scope === 'mine' || !isAdmin(req)
+  const ctx = { mine, myEmp, userId: req.user.id, p }
 
-  const where = [], params = []
+  // Scope (who can see which allotments) + optional team filter — applies to today's rows and carry-over.
+  const scope = [], sparams = []
   if (mine) {
-    where.push('EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?)')
-    params.push(myEmp)
+    scope.push('EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?)')
+    sparams.push(myEmp)
   } else if (!p.edit) {
-    where.push('(a.created_by = ? OR EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?))')
-    params.push(req.user.id, myEmp)
+    scope.push('(a.created_by = ? OR EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?))')
+    sparams.push(req.user.id, myEmp)
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '')) { where.push(`${LOCAL('a.created_at')} = ?`); params.push(req.query.date) }
-  if (TEAMS[req.query.team]) { where.push('a.team = ?'); params.push(req.query.team) }
+  if (TEAMS[req.query.team]) { scope.push('a.team = ?'); sparams.push(req.query.team) }
 
-  const allotments = await query(
-    `SELECT a.id, a.team, a.self_allotted, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name, ${LOCAL('a.created_at')} = ${TODAY} AS is_today
-       FROM work_allotments a LEFT JOIN users u ON u.id = a.created_by
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY a.created_at DESC, a.id DESC`, params)
-  if (!allotments.length) return res.json({ teams: TEAMS, allotments: [] })
+  const dateReq = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : null
+  const viewingToday = !dateReq || dateReq === serverTodayISO()
+  const SEL = `SELECT a.id, a.team, a.self_allotted, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name,
+                      ${LOCAL('a.created_at')} = ${TODAY} AS is_today, ${LOCAL('a.created_at')} AS allot_date
+                 FROM work_allotments a LEFT JOIN users u ON u.id = a.created_by`
 
-  const ids = allotments.map(a => a.id)
-  const items = await query(
-    `SELECT i.id, i.allotment_id, i.project_id, i.works, p.name AS project_name, p.client_name
-       FROM work_allotment_items i JOIN project_master p ON p.id = i.project_id
-      WHERE i.allotment_id IN (${ids.map(() => '?').join(',')}) ORDER BY i.id`, ids)
-  const members = items.length ? await query(
-    `SELECT m.item_id, e.id, e.user_id, e.name, e.emp_no, e.photo FROM work_allotment_members m JOIN employees e ON e.id = m.employee_id
-      WHERE m.item_id IN (${items.map(() => '?').join(',')}) ORDER BY e.name`, items.map(i => i.id)) : []
+  // Primary rows: the selected date (today by default).
+  const dateWhere = dateReq ? [...scope, `${LOCAL('a.created_at')} = ?`] : scope
+  const dateParams = dateReq ? [...sparams, dateReq] : sparams
+  const primaryRows = await query(`${SEL} ${dateWhere.length ? 'WHERE ' + dateWhere.join(' AND ') : ''} ORDER BY a.created_at DESC, a.id DESC`, dateParams)
 
-  const memBy = new Map()
-  for (const m of members) memBy.set(m.item_id, [...(memBy.get(m.item_id) || []), { id: m.id, user_id: m.user_id, name: m.name, emp_no: m.emp_no, photo: m.photo }])
-  const itemBy = new Map()
-  for (const i of items) {
-    let works = []
-    try { works = JSON.parse(i.works) } catch { works = [i.works] }
-    itemBy.set(i.allotment_id, [...(itemBy.get(i.allotment_id) || []), {
-      id: i.id, project_id: i.project_id, project_name: i.project_name, client_name: i.client_name, works, employees: memBy.get(i.id) || [],
-    }])
+  let carryRows = []
+  if (viewingToday) {
+    // Carry-over: still-pending works from the past 7 days, so the backlog is visible for admins too.
+    const cw = [...scope, `${LOCAL('a.created_at')} BETWEEN DATE_SUB(${TODAY}, INTERVAL 7 DAY) AND DATE_SUB(${TODAY}, INTERVAL 1 DAY)`]
+    carryRows = await query(`${SEL} WHERE ${cw.join(' AND ')} ORDER BY a.created_at DESC, a.id DESC`, sparams)
   }
-  // "My work" (every non-admin): only my own projects in each allotment, and only me on them.
-  // A trimmed allotment can't be edited from here, or saving would drop everyone else's part.
-  const own = list => list
-    .filter(i => i.employees.some(e => e.id === myEmp))
-    .map(i => ({ ...i, employees: i.employees.filter(e => e.id === myEmp) }))
-  const tl = await timelines(ids, mine ? req.user.id : null)
-  const withWork = (a, list) => list.map(i => ({ ...i, employees: i.employees.map(e => ({ ...e, ...tl(a.id, i.project_id, e.user_id) })) }))
-  res.json({
-    teams: TEAMS,
-    allotments: allotments.map(a => ({
-      ...a, items: withWork(a, mine ? own(itemBy.get(a.id) || []) : itemBy.get(a.id) || []),
-      is_today: !!a.is_today,
-      can_edit: !mine && !!a.is_today && (!!p.edit || (!!p.create && a.created_by === req.user.id)),
-    })).filter(a => a.items.length),
-  })
+
+  const [primary, carry] = await Promise.all([
+    buildAllotments(primaryRows, ctx),
+    buildAllotments(carryRows, ctx, { carry: true }),
+  ])
+  res.json({ teams: TEAMS, allotments: [...primary, ...carry] })
 })
 
+// ---- My Tasks: consolidated view for non-admins ----
+// Returns today's tasks + uncompleted tasks from past 7 days + open tickets assigned to this user.
+r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const uid = req.user.id
+  const [me] = await query('SELECT e.id FROM employees e WHERE e.user_id = ? LIMIT 1', [uid])
+  if (!me) return res.json({ projects: [], overdue: [], tickets: [] })
+  const empId = me.id
+
+  // Today's allotment items
+  const todayItems = await query(
+    `SELECT a.id AS allotment_id, i.id AS item_id, i.project_id, i.works,
+            p.name AS project_name, p.client_name, a.self_allotted,
+            ${LOCAL('a.created_at')} AS allotment_date
+       FROM work_allotments a
+       JOIN work_allotment_items i ON i.allotment_id = a.id
+       JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
+       JOIN project_master p ON p.id = i.project_id
+      WHERE ${LOCAL('a.created_at')} = ${TODAY}
+      ORDER BY i.project_id, a.id`, [empId])
+
+  // Past 7 days' items (to find uncompleted)
+  const pastItems = await query(
+    `SELECT a.id AS allotment_id, i.id AS item_id, i.project_id, i.works,
+            p.name AS project_name, p.client_name,
+            ${LOCAL('a.created_at')} AS allotment_date
+       FROM work_allotments a
+       JOIN work_allotment_items i ON i.allotment_id = a.id
+       JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
+       JOIN project_master p ON p.id = i.project_id
+      WHERE ${LOCAL('a.created_at')} BETWEEN DATE_SUB(${TODAY}, INTERVAL 7 DAY) AND DATE_SUB(${TODAY}, INTERVAL 1 DAY)
+      ORDER BY allotment_date DESC, i.project_id`, [empId])
+
+  const allItemIds = [...todayItems, ...pastItems].map(i => i.item_id)
+  const allAllotIds = [...new Set([...todayItems, ...pastItems].map(i => i.allotment_id))]
+
+  // Completion records for all relevant items
+  const completions = allItemIds.length ? await query(
+    `SELECT item_id, work_id FROM allot_work_completions WHERE employee_id = ? AND item_id IN (${allItemIds.map(() => '?').join(',')})`,
+    [empId, ...allItemIds]) : []
+  const completedSet = new Set(completions.map(c => `${c.item_id}:${c.work_id}`))
+
+  // Task-level timer state and seconds (today + overdue allotments)
+  const todayAllotIds = [...new Set(todayItems.map(i => i.allotment_id))]
+  const allTaskAllotIds = [...new Set([...todayItems, ...pastItems].map(i => i.allotment_id))]
+  let taskTimers = new Map(), taskSeconds = new Map()
+  if (allTaskAllotIds.length) {
+    const IN = allTaskAllotIds.map(() => '?').join(',')
+    const [lastEvs, secRows] = await Promise.all([
+      query(`SELECT ev.allotment_id, ev.project_id, ev.work_id, ev.action, ev.auto
+               FROM allot_time_events ev
+              WHERE ev.allotment_id IN (${IN}) AND ev.user_id = ? AND ev.work_id IS NOT NULL
+                AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND work_id = ev.work_id AND user_id = ev.user_id)`,
+        [...allTaskAllotIds, uid]),
+      query(`SELECT allotment_id, project_id, work_id, SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END) AS secs
+               FROM allot_time_logs WHERE allotment_id IN (${IN}) AND user_id = ? AND work_id IS NOT NULL
+              GROUP BY allotment_id, project_id, work_id`,
+        [...allTaskAllotIds, uid]),
+    ])
+    for (const ev of lastEvs) {
+      const state = ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
+      taskTimers.set(`${ev.allotment_id}:${ev.project_id}:${ev.work_id}`, { state, auto_paused: state === 'paused' && !!ev.auto })
+    }
+    for (const r of secRows) taskSeconds.set(`${r.allotment_id}:${r.project_id}:${r.work_id}`, Number(r.secs))
+  }
+
+  // EOD submissions for today
+  const eodRows = todayAllotIds.length ? await query(
+    `SELECT allotment_id, project_id FROM allot_eods WHERE user_id = ? AND allotment_id IN (${todayAllotIds.map(() => '?').join(',')})`,
+    [uid, ...todayAllotIds]) : []
+  const eodSet = new Set(eodRows.map(e => `${e.allotment_id}:${e.project_id}`))
+
+  // Project total seconds (task timers + ticket timers on allotted projects, today)
+  const projSeconds = new Map()
+  if (todayAllotIds.length) {
+    const IN = todayAllotIds.map(() => '?').join(',')
+    const [taskSecs, tixSecs] = await Promise.all([
+      query(`SELECT i.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
+               FROM allot_time_logs l JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+              WHERE l.allotment_id IN (${IN}) AND l.user_id = ? GROUP BY i.project_id`,
+        [...todayAllotIds, uid]),
+      query(`SELECT a.id AS allotment_id, t.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
+               FROM work_allotments a
+               JOIN work_allotment_items i ON i.allotment_id = a.id
+               JOIN tickets t ON t.project_id = i.project_id
+               JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${TODAY}
+              WHERE a.id IN (${IN}) AND l.user_id = ?
+              GROUP BY t.project_id`,
+        [...todayAllotIds, uid]),
+    ])
+    for (const r of [...taskSecs, ...tixSecs]) projSeconds.set(r.project_id, (projSeconds.get(r.project_id) || 0) + Number(r.secs))
+  }
+
+  // Open tickets assigned to this user
+  const tickets = await query(
+    `SELECT t.id, t.ticket_no, t.title, t.project_id, t.status, t.priority, t.type,
+            p.name AS project_name, p.client_name
+       FROM tickets t
+       JOIN ticket_assignees ta ON ta.ticket_id = t.id
+       JOIN employees e2 ON e2.id = ta.employee_id AND e2.user_id = ?
+       JOIN project_master p ON p.id = t.project_id
+      WHERE t.status NOT IN ('completed', 'closed')
+      ORDER BY t.project_id, t.id DESC`, [uid])
+
+  // Ticket timer states and seconds
+  let ticketTimers = new Map(), ticketSecs = new Map()
+  if (tickets.length) {
+    const TIN = tickets.map(() => '?').join(',')
+    const tids = tickets.map(t => t.id)
+    const [tevs, tlogs] = await Promise.all([
+      query(`SELECT ev.ticket_id, ev.action FROM ticket_time_events ev
+              WHERE ev.user_id = ? AND ev.ticket_id IN (${TIN}) AND ev.action <> 'manual'
+                AND ev.id = (SELECT MAX(id) FROM ticket_time_events WHERE ticket_id = ev.ticket_id AND user_id = ev.user_id AND action <> 'manual')`,
+        [uid, ...tids]),
+      query(`SELECT ticket_id, SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END) AS secs
+               FROM ticket_time_logs WHERE user_id = ? AND ticket_id IN (${TIN}) GROUP BY ticket_id`,
+        [uid, ...tids]),
+    ])
+    for (const ev of tevs) ticketTimers.set(ev.ticket_id, ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running')
+    for (const r of tlogs) ticketSecs.set(r.ticket_id, Number(r.secs))
+  }
+
+  // Build today projects
+  const projects = todayItems.map(it => {
+    const works = normalizeWorks(it.works).map(w => ({
+      ...w,
+      completed: completedSet.has(`${it.item_id}:${w.id}`),
+      seconds: taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0,
+      timer: taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false },
+    }))
+    const projectTickets = tickets.filter(t => t.project_id === it.project_id).map(t => ({
+      ...t, timer_state: ticketTimers.get(t.id) || 'idle', seconds: ticketSecs.get(t.id) || 0,
+    }))
+    return {
+      project_id: it.project_id, project_name: it.project_name, client_name: it.client_name,
+      allotment_id: it.allotment_id, item_id: it.item_id,
+      allotment_date: it.allotment_date, is_today: true, self_allotted: !!it.self_allotted,
+      eod_submitted: eodSet.has(`${it.allotment_id}:${it.project_id}`),
+      project_seconds: projSeconds.get(it.project_id) || 0,
+      works, tickets: projectTickets,
+    }
+  })
+
+  // Build overdue (past uncompleted works)
+  const overdue = []
+  for (const it of pastItems) {
+    const incompleteWorks = normalizeWorks(it.works)
+      .filter(w => !completedSet.has(`${it.item_id}:${w.id}`))
+    if (!incompleteWorks.length) continue
+    // Skip if the same project is already in today's list
+    const inToday = projects.some(p => p.project_id === it.project_id)
+    overdue.push({
+      project_id: it.project_id, project_name: it.project_name, client_name: it.client_name,
+      allotment_id: it.allotment_id, item_id: it.item_id,
+      allotment_date: it.allotment_date, in_today: inToday,
+      works: incompleteWorks.map(w => ({
+        ...w,
+        completed: false,
+        seconds: taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0,
+        timer: taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false },
+      })),
+    })
+  }
+
+  // Tickets not in any project (edge case: project not in today's allotments)
+  const projectsInToday = new Set(projects.map(p => p.project_id))
+  const orphanTickets = tickets
+    .filter(t => !projectsInToday.has(t.project_id))
+    .map(t => ({ ...t, timer_state: ticketTimers.get(t.id) || 'idle', seconds: ticketSecs.get(t.id) || 0 }))
+
+  // Can self-allot if any assigned project is not yet in today's allotments
+  const myProjects = await query(MY_PROJECTS, [empId])
+  const todayPids = new Set(todayItems.map(i => i.project_id))
+  const canSelfAllot = myProjects.some(p => !todayPids.has(p.id))
+
+  res.json({ projects, overdue, orphan_tickets: orphanTickets, can_self_allot: canSelfAllot })
+})
+
+// ---- Save helpers ----
 async function save(tx, allotmentId, b) {
   const pids = b.items.map(i => i.project_id)
   const found = await tx.query(`SELECT id FROM project_master WHERE id IN (${pids.map(() => '?').join(',')})`, pids)
@@ -121,16 +382,15 @@ async function save(tx, allotmentId, b) {
   const emps = await tx.query(`SELECT id FROM employees WHERE id IN (${eids.map(() => '?').join(',')})`, eids)
   if (emps.length !== eids.length) throw fail(400, 'One of the employees no longer exists.')
 
-  await tx.query('DELETE FROM work_allotment_items WHERE allotment_id = ?', [allotmentId]) // members go with them (cascade)
+  await tx.query('DELETE FROM work_allotment_items WHERE allotment_id = ?', [allotmentId])
   for (const it of b.items) {
     const { insertId } = await tx.query('INSERT INTO work_allotment_items (allotment_id, project_id, works) VALUES (?, ?, ?)',
-      [allotmentId, it.project_id, JSON.stringify(it.works)])
+      [allotmentId, it.project_id, serializeWorks(it.works)])
     for (const e of it.employee_ids) await tx.query('INSERT INTO work_allotment_members (item_id, employee_id) VALUES (?, ?)', [insertId, e])
   }
   await stopRemoved(tx, allotmentId)
 }
 
-// Anyone no longer on a project of this allotment: stop their timer there (time so far is kept).
 async function stopRemoved(tx, allotmentId) {
   const gone = await tx.query(
     `SELECT ev.project_id, ev.user_id FROM allot_time_events ev
@@ -155,9 +415,7 @@ r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
   res.status(201).json({ id })
 })
 
-// ---------- Allot yourself ----------
-// Anyone with Work Allotment view can allot work to themselves for today, on projects assigned to them
-// (Projects → assign employees). The team comes from their role.
+// ---- Self-allot ----
 async function myself(req) {
   const [e] = await query('SELECT e.id, r.team FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ? LIMIT 1', [req.user.id])
   if (!e) throw fail(400, 'Your login is not linked to an employee record.')
@@ -168,24 +426,47 @@ const MY_PROJECTS = `SELECT p.id, p.name, p.client_name FROM project_master p JO
 
 r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) => {
   const me = await myself(req)
-  res.json({ team: me.team, team_label: TEAMS[me.team] || null, projects: await query(MY_PROJECTS, [me.id]) })
+  const all = await query(MY_PROJECTS, [me.id])
+  // Filter out projects already self-allotted today
+  const usedRows = all.length ? await query(
+    `SELECT DISTINCT i.project_id FROM work_allotments a
+       JOIN work_allotment_items i ON i.allotment_id = a.id
+       JOIN work_allotment_members m ON m.item_id = i.id
+      WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY}`, [me.id]) : []
+  const usedPids = new Set(usedRows.map(r => r.project_id))
+  const remaining = all.filter(p => !usedPids.has(p.id))
+  res.json({ team: me.team, team_label: TEAMS[me.team] || null, projects: remaining })
 })
 
+const selfWork = z.object({
+  id: z.string().max(36).optional(),
+  text: z.string().trim().max(500).min(1),
+  priority: z.enum(['high', 'medium', 'low']).nullable().optional(),
+})
 const selfBody = z.object({
   items: z.array(z.object({
     project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }),
-    works: item.shape.works,
+    works: z.array(z.union([z.string().trim().max(500), selfWork]))
+      .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
+      .refine(a => a.length > 0, 'Enter at least one work.').refine(a => a.length <= 50),
   })).min(1, 'Add at least one project.').max(30),
 })
+
 r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   const b = selfBody.parse(req.body)
   const me = await myself(req)
   const allowed = new Set((await query(MY_PROJECTS, [me.id])).map(p => p.id))
   if (b.items.some(i => !allowed.has(i.project_id))) throw fail(403, 'You can allot yourself only projects assigned to you.')
-  if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice. Put all its works in one block.')
-  const [has] = await query(`SELECT 1 FROM work_allotments a JOIN work_allotment_items i ON i.allotment_id = a.id JOIN work_allotment_members m ON m.item_id = i.id
-    WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY} LIMIT 1`, [me.id])
-  if (has) throw fail(409, 'You already have work allotted for today.')
+  if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice.')
+  // Check only specific projects, not all — allows multiple self-allotments per day for different projects
+  const pids = b.items.map(i => i.project_id)
+  const existing = pids.length ? await query(
+    `SELECT DISTINCT i.project_id FROM work_allotments a
+       JOIN work_allotment_items i ON i.allotment_id = a.id
+       JOIN work_allotment_members m ON m.item_id = i.id
+      WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY} AND i.project_id IN (${pids.map(() => '?').join(',')})`,
+    [me.id, ...pids]) : []
+  if (existing.length) throw fail(409, 'One of these projects is already in your work for today.')
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (team, created_by, self_allotted) VALUES (?, ?, 1)', [me.team, req.user.id])
     await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id] })) })
@@ -194,7 +475,47 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   res.status(201).json({ id })
 })
 
-// Change: editors any; creators their own. Only today's allotments; past days are locked.
+// ---- Edit my works (non-admin: can only change the works list on an item they're on) ----
+r.put('/items/:iid/works', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const iid = Number(req.params.iid)
+  const uid = req.user.id
+  const { works } = z.object({
+    works: z.array(z.union([z.string().trim().max(500), selfWork]))
+      .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
+      .refine(a => a.length > 0, 'Enter at least one work.').refine(a => a.length <= 50),
+  }).parse(req.body)
+
+  // Verify user is on this item and it belongs to today's allotment
+  const [item] = await query(
+    `SELECT i.id, i.allotment_id FROM work_allotment_items i
+      JOIN work_allotment_members m ON m.item_id = i.id
+      JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
+      JOIN work_allotments a ON a.id = i.allotment_id AND ${LOCAL('a.created_at')} = ${TODAY}
+     WHERE i.id = ? LIMIT 1`, [uid, iid])
+  if (!item) throw fail(404, 'Item not found or not editable.')
+
+  // Keep existing work ids where present
+  const existing = normalizeWorks((await query('SELECT works FROM work_allotment_items WHERE id = ?', [iid]))[0]?.works || '[]')
+  const existingById = new Map(existing.map(w => [w.id, w]))
+  const newWorks = works.map(w => {
+    const ex = w.id ? existingById.get(w.id) : null
+    return { id: ex?.id || w.id || newId(), text: w.text, priority: w.priority ?? ex?.priority ?? null }
+  })
+  // A task someone already marked completed can't be removed or re-worded (undo the completion first).
+  const done = await query('SELECT DISTINCT work_id FROM allot_work_completions WHERE item_id = ?', [iid])
+  const keptById = new Map(newWorks.map(w => [w.id, w]))
+  for (const d of done) {
+    const ex = existingById.get(d.work_id)
+    if (!ex) continue
+    const nw = keptById.get(d.work_id)
+    if (!nw) throw fail(400, 'A completed task can’t be removed. Reopen it first, then edit.')
+    if ((nw.text || '').trim() !== (ex.text || '').trim()) throw fail(400, 'A completed task can’t be edited. Reopen it first, then edit.')
+  }
+  await query('UPDATE work_allotment_items SET works = ? WHERE id = ?', [JSON.stringify(newWorks), iid])
+  res.json({ ok: true, works: newWorks })
+})
+
+// ---- Admin edit/delete ----
 async function assertCanChange(req, id) {
   const [a] = await query(`SELECT id, created_by, ${LOCAL('created_at')} = ${TODAY} AS is_today FROM work_allotments WHERE id = ?`, [id])
   const p = perms(req)
@@ -219,55 +540,8 @@ r.delete('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, 
   res.json({ ok: true })
 })
 
-// ---------- Project timer, timelines and EOD ----------
-// One timer per person per allotted project. Ticket time on the same project, the same day, joins the timeline.
-
-async function timelines(ids, onlyUser) {
-  const IN = ids.map(() => '?').join(',')
-  const u = onlyUser ? ' AND user_id = ?' : ''
-  const args = onlyUser ? [...ids, onlyUser] : ids
-  const [logs, last, eods, tickets] = await Promise.all([
-    query(`SELECT allotment_id, project_id, user_id, started_at, ended_at,
-                  CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END AS seconds
-             FROM allot_time_logs WHERE allotment_id IN (${IN})${u} ORDER BY started_at`, args),
-    query(`SELECT ev.allotment_id, ev.project_id, ev.user_id, ev.action, ev.auto FROM allot_time_events ev
-            WHERE ev.allotment_id IN (${IN})${u.replace('user_id', 'ev.user_id')}
-              AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND user_id = ev.user_id)`, args),
-    query(`SELECT allotment_id, project_id, user_id, points, submitted_at FROM allot_eods WHERE allotment_id IN (${IN})${u}`, args),
-    // ticket work on the same project, on the allotment's office day
-    query(`SELECT a.id AS allotment_id, t.project_id, l.user_id, t.id AS ticket_id, t.ticket_no, t.title, l.started_at, l.ended_at,
-                  CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END AS seconds
-             FROM work_allotments a
-             JOIN work_allotment_items i ON i.allotment_id = a.id
-             JOIN tickets t ON t.project_id = i.project_id
-             JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${LOCAL('a.created_at')}
-            WHERE a.id IN (${IN})${onlyUser ? ' AND l.user_id = ?' : ''} ORDER BY l.started_at`, args),
-  ])
-  const k = (a, p, u) => `${a}:${p}:${u}`
-  const group = (rows, f) => { const m = new Map(); for (const r of rows) { const key = k(r.allotment_id, r.project_id, r.user_id); m.set(key, [...(m.get(key) || []), f(r)]) } return m }
-  const logBy = group(logs, r => ({ kind: 'project', started_at: r.started_at, ended_at: r.ended_at, seconds: Number(r.seconds) }))
-  const tixBy = group(tickets, r => ({ kind: 'ticket', ticket_id: r.ticket_id, ticket_no: r.ticket_no, title: r.title, started_at: r.started_at, ended_at: r.ended_at, seconds: Number(r.seconds) }))
-  const lastBy = new Map(last.map(r => [k(r.allotment_id, r.project_id, r.user_id), r]))
-  const eodBy = new Map(eods.map(r => [k(r.allotment_id, r.project_id, r.user_id), r]))
-  return (aid, pid, uid) => {
-    const key = k(aid, pid, uid)
-    const ev = lastBy.get(key)
-    const state = !ev || ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
-    const project = logBy.get(key) || [], ticket = tixBy.get(key) || []
-    const e = eodBy.get(key)
-    let points = []
-    if (e) { try { points = typeof e.points === 'string' ? JSON.parse(e.points) : e.points } catch { points = [] } }
-    return {
-      timer: { state, auto_paused: state === 'paused' && !!ev?.auto },
-      project_seconds: project.reduce((n, x) => n + x.seconds, 0),
-      ticket_seconds: ticket.reduce((n, x) => n + x.seconds, 0),
-      timeline: [...project, ...ticket].sort((x, y) => String(x.started_at).localeCompare(String(y.started_at))),
-      eod: e ? { points, submitted_at: e.submitted_at } : null,
-    }
-  }
-}
-
-// Is the signed-in person on this allotted project? Returns the allotment (with is_today) or fails.
+// ---- Task-level timer ----
+// Is the signed-in person on this allotted project today?
 async function myAllotted(req) {
   const aid = Number(req.params.aid), pid = Number(req.params.pid)
   const [row] = await query(
@@ -282,23 +556,125 @@ async function myAllotted(req) {
   return { aid, pid, ...row, is_today: !!row.is_today }
 }
 
+// Task-level timer: POST /work-allotments/:aid/projects/:pid/tasks/:wid/timer
+r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const { action } = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']) }).parse(req.body)
+  const a = await myAllotted(req)
+  const uid = req.user.id
+  const wid = req.params.wid
+
+  // Verify work_id exists in this item's works
+  const [itemRow] = await query(
+    'SELECT i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
+  if (!itemRow) throw fail(404, 'Item not found.')
+  const works = normalizeWorks(itemRow.works)
+  if (!works.find(w => w.id === wid)) throw fail(404, 'Task not found in this allotment.')
+
+  const out = await transaction(async tx => {
+    await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
+    const s = await allotState(tx, a.aid, a.pid, uid, wid)
+    const open = async () => {
+      if (a.is_today) {
+        const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, uid])
+        if (eod) throw fail(409, 'Your EOD for this project is submitted.')
+      }
+      // Starting a task auto-switches: stop whatever else (ticket or another task/project) is running first.
+      await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
+      await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, work_id, started_at) VALUES (?, ?, ?, ?, NOW())', [a.aid, a.pid, uid, wid])
+    }
+    const close = () => closeOpen(tx, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [a.aid, a.pid, uid, wid])
+    if (action === 'start') { if (s.state !== 'idle') throw fail(409, s.state === 'running' ? 'Timer already running.' : 'Timer paused. Resume it instead.'); await open() }
+    else if (action === 'resume') { if (s.state !== 'paused') throw fail(409, s.state === 'running' ? 'Timer already running.' : 'Start the timer first.'); await open() }
+    else if (action === 'pause') { if (s.state !== 'running') throw fail(409, 'Timer not running.'); await close() }
+    else { if (s.state === 'idle') throw fail(409, 'Timer not running.'); await close() }
+    await tx.query('INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action) VALUES (?, ?, ?, ?, ?)', [a.aid, a.pid, uid, wid, action])
+    return allotState(tx, a.aid, a.pid, uid, wid)
+  })
+  res.json(out)
+})
+
+// Mark a task complete (stops its timer if running)
+r.post('/:aid/projects/:pid/tasks/:wid/complete', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const a = await myAllotted(req)
+  const uid = req.user.id
+  const wid = req.params.wid
+
+  const [itemRow] = await query(
+    'SELECT i.id AS item_id, i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
+  if (!itemRow) throw fail(404, 'Item not found.')
+  const works = normalizeWorks(itemRow.works)
+  if (!works.find(w => w.id === wid)) throw fail(404, 'Task not found.')
+
+  const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
+  if (!me) throw fail(400, 'Employee record not found.')
+
+  // Stop running timer for this task
+  const s = await allotState({ query }, a.aid, a.pid, uid, wid)
+  if (s.state !== 'idle') {
+    await closeOpen({ query }, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [a.aid, a.pid, uid, wid])
+    await query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'stop', 'Stopped: task completed')", [a.aid, a.pid, uid, wid])
+  }
+
+  try {
+    await query('INSERT INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [itemRow.item_id, wid, me.id])
+  } catch (e) {
+    if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'Task is already marked complete.')
+    throw e
+  }
+  res.json({ ok: true })
+})
+
+// Mark a task incomplete (undo complete)
+r.delete('/:aid/projects/:pid/tasks/:wid/complete', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const uid = req.user.id
+  const { aid, pid, wid } = { aid: Number(req.params.aid), pid: Number(req.params.pid), wid: req.params.wid }
+  const [itemRow] = await query(
+    `SELECT i.id AS item_id FROM work_allotment_items i
+      JOIN work_allotment_members m ON m.item_id = i.id
+      JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
+      WHERE i.allotment_id = ? AND i.project_id = ? LIMIT 1`, [uid, aid, pid])
+  if (!itemRow) throw fail(404, 'Item not found.')
+  const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
+  await query('DELETE FROM allot_work_completions WHERE item_id = ? AND work_id = ? AND employee_id = ?', [itemRow.item_id, wid, me.id])
+  res.json({ ok: true })
+})
+
+// Also mark overdue tasks complete (from past allotments, item_id only)
+r.post('/items/:iid/tasks/:wid/complete', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const uid = req.user.id
+  const iid = Number(req.params.iid)
+  const wid = req.params.wid
+  const [itemRow] = await query(
+    `SELECT i.id FROM work_allotment_items i
+      JOIN work_allotment_members m ON m.item_id = i.id
+      JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
+      WHERE i.id = ? LIMIT 1`, [uid, iid])
+  if (!itemRow) throw fail(404, 'Item not found.')
+  const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
+  if (!me) throw fail(400, 'Employee record not found.')
+  try {
+    await query('INSERT INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [iid, wid, me.id])
+  } catch (e) {
+    if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'Already complete.')
+    throw e
+  }
+  res.json({ ok: true })
+})
+
+// ---- Project-level timer (backward compat) ----
 r.post('/:aid/projects/:pid/timer', requirePerm('work_allotment', 'view'), async (req, res) => {
   const { action } = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']) }).parse(req.body)
   const a = await myAllotted(req)
   const uid = req.user.id
   const out = await transaction(async tx => {
-    await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid]) // one click at a time per person
+    await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
     const s = await allotState(tx, a.aid, a.pid, uid)
     const open = async () => {
       if (!a.is_today) throw fail(409, 'Only today\'s allotted work can be timed.')
       const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, uid])
       if (eod) throw fail(409, 'Your EOD for this project is submitted, so the task is closed for today.')
-      const [tix] = await tx.query('SELECT t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL LIMIT 1', [uid])
-      if (tix) throw fail(409, `Your ticket timer is running on ${tix.ticket_no}. Pause or stop it first; this project resumes by itself when you do.`)
-      const [other] = await tx.query(
-        `SELECT p.name FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
-          WHERE l.user_id = ? AND l.ended_at IS NULL AND NOT (l.allotment_id = ? AND l.project_id = ?) LIMIT 1`, [uid, a.aid, a.pid])
-      if (other) throw fail(409, `Your timer is running on ${other.name}. Pause or stop it first.`)
+      // Starting this project auto-switches: stop whatever else (ticket or another task/project) is running first.
+      await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
       await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, started_at) VALUES (?, ?, ?, NOW())', [a.aid, a.pid, uid])
     }
     const close = () => closeOpen(tx, 'allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, uid])
@@ -312,7 +688,7 @@ r.post('/:aid/projects/:pid/timer', requirePerm('work_allotment', 'view'), async
   res.json(out)
 })
 
-// End-of-day note for one allotted project. Once submitted it cannot be changed.
+// End-of-day note
 r.post('/:aid/projects/:pid/eod', requirePerm('work_allotment', 'view'), async (req, res) => {
   const { points } = z.object({
     points: z.array(z.string().trim().max(1000)).transform(a => a.filter(Boolean))
@@ -320,7 +696,6 @@ r.post('/:aid/projects/:pid/eod', requirePerm('work_allotment', 'view'), async (
   }).parse(req.body)
   const a = await myAllotted(req)
   try {
-    // Submitting the EOD closes the task: a running or paused timer stops (time kept).
     const s = await allotState({ query }, a.aid, a.pid, req.user.id)
     if (s.state !== 'idle') {
       await closeOpen({ query }, 'allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, req.user.id])
@@ -333,5 +708,64 @@ r.post('/:aid/projects/:pid/eod', requirePerm('work_allotment', 'view'), async (
   }
   res.status(201).json({ ok: true })
 })
+
+// ---- Timelines (admin view: project-level timers + ticket time) ----
+async function timelines(ids, onlyUser) {
+  const IN = ids.map(() => '?').join(',')
+  const u = onlyUser ? ' AND user_id = ?' : ''
+  const args = onlyUser ? [...ids, onlyUser] : ids
+  const [logs, last, eods, tickets, taskSecs, taskLast] = await Promise.all([
+    query(`SELECT allotment_id, project_id, user_id, started_at, ended_at,
+                  CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END AS seconds
+             FROM allot_time_logs WHERE allotment_id IN (${IN})${u} ORDER BY started_at`, args),
+    query(`SELECT ev.allotment_id, ev.project_id, ev.user_id, ev.action, ev.auto FROM allot_time_events ev
+            WHERE ev.allotment_id IN (${IN})${u.replace('user_id', 'ev.user_id')}
+              AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND user_id = ev.user_id)`, args),
+    query(`SELECT allotment_id, project_id, user_id, points, submitted_at FROM allot_eods WHERE allotment_id IN (${IN})${u}`, args),
+    query(`SELECT a.id AS allotment_id, t.project_id, l.user_id, t.id AS ticket_id, t.ticket_no, t.title, l.started_at, l.ended_at,
+                  CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END AS seconds
+             FROM work_allotments a
+             JOIN work_allotment_items i ON i.allotment_id = a.id
+             JOIN tickets t ON t.project_id = i.project_id
+             JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${LOCAL('a.created_at')}
+            WHERE a.id IN (${IN})${onlyUser ? ' AND l.user_id = ?' : ''} ORDER BY l.started_at`, args),
+    // Per-task (per-work) seconds and latest state, so each work point shows its own hours.
+    query(`SELECT allotment_id, project_id, user_id, work_id,
+                  SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END) AS secs
+             FROM allot_time_logs WHERE allotment_id IN (${IN})${u} AND work_id IS NOT NULL
+            GROUP BY allotment_id, project_id, user_id, work_id`, args),
+    query(`SELECT ev.allotment_id, ev.project_id, ev.user_id, ev.work_id, ev.action, ev.auto FROM allot_time_events ev
+            WHERE ev.allotment_id IN (${IN})${u.replace('user_id', 'ev.user_id')} AND ev.work_id IS NOT NULL
+              AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND user_id = ev.user_id AND work_id = ev.work_id)`, args),
+  ])
+  const k = (a, p, u) => `${a}:${p}:${u}`
+  const group = (rows, f) => { const m = new Map(); for (const r of rows) { const key = k(r.allotment_id, r.project_id, r.user_id); m.set(key, [...(m.get(key) || []), f(r)]) } return m }
+  const logBy = group(logs, r => ({ kind: 'project', started_at: r.started_at, ended_at: r.ended_at, seconds: Number(r.seconds) }))
+  const tixBy = group(tickets, r => ({ kind: 'ticket', ticket_id: r.ticket_id, ticket_no: r.ticket_no, title: r.title, started_at: r.started_at, ended_at: r.ended_at, seconds: Number(r.seconds) }))
+  const lastBy = new Map(last.map(r => [k(r.allotment_id, r.project_id, r.user_id), r]))
+  const eodBy = new Map(eods.map(r => [k(r.allotment_id, r.project_id, r.user_id), r]))
+  const taskSecBy = new Map() // a:p:u -> Map(work_id -> secs)
+  for (const r of taskSecs) { const key = k(r.allotment_id, r.project_id, r.user_id); const m = taskSecBy.get(key) || new Map(); m.set(String(r.work_id), Number(r.secs)); taskSecBy.set(key, m) }
+  const taskStateBy = new Map() // a:p:u -> Map(work_id -> {state, auto_paused})
+  for (const r of taskLast) { const key = k(r.allotment_id, r.project_id, r.user_id); const m = taskStateBy.get(key) || new Map(); const st = r.action === 'stop' ? 'idle' : r.action === 'pause' ? 'paused' : 'running'; m.set(String(r.work_id), { state: st, auto_paused: st === 'paused' && !!r.auto }); taskStateBy.set(key, m) }
+  return (aid, pid, uid) => {
+    const key = k(aid, pid, uid)
+    const ev = lastBy.get(key)
+    const state = !ev || ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
+    const project = logBy.get(key) || [], ticket = tixBy.get(key) || []
+    const e = eodBy.get(key)
+    let points = []
+    if (e) { try { points = typeof e.points === 'string' ? JSON.parse(e.points) : e.points } catch { points = [] } }
+    return {
+      timer: { state, auto_paused: state === 'paused' && !!ev?.auto },
+      project_seconds: project.reduce((n, x) => n + x.seconds, 0),
+      ticket_seconds: ticket.reduce((n, x) => n + x.seconds, 0),
+      timeline: [...project, ...ticket].sort((x, y) => String(x.started_at).localeCompare(String(y.started_at))),
+      taskSeconds: taskSecBy.get(key) || new Map(),
+      taskTimers: taskStateBy.get(key) || new Map(),
+      eod: e ? { points, submitted_at: e.submitted_at } : null,
+    }
+  }
+}
 
 export default r

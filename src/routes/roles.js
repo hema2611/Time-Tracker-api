@@ -11,6 +11,8 @@ const roleSchema = z.object({
   name: z.string().trim().min(1, 'Role name is required.').max(120),
   // Team of people in this role: their self-allotted work is filed under it.
   team: z.preprocess(v => (v === '' || v == null ? null : v), z.enum(['website', 'application', 'both', 'administration'], { message: 'Pick a team.' }).nullable()).default(null),
+  // QA / testing team: people in this role can move a ticket In Testing → Completed or back to In Progress.
+  is_qa: z.preprocess(v => (v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0), z.number()).default(0),
   status: z.enum(['active', 'inactive']).default('active'),
 })
 
@@ -19,7 +21,7 @@ const roleSchema = z.object({
 r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView(req, res, next)), async (req, res) => {
   const activeOnly = req.query.status === 'active'
   const rows = await query(
-    `SELECT id, name, team, status, created_at, updated_at FROM roles ${activeOnly ? "WHERE status = 'active'" : ''} ORDER BY name`,
+    `SELECT id, name, team, is_qa, status, created_at, updated_at FROM roles ${activeOnly ? "WHERE status = 'active'" : ''} ORDER BY name`,
   )
   res.json({ roles: rows })
 })
@@ -27,7 +29,7 @@ r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView
 r.post('/', requirePerm('roles', 'create'), async (req, res) => {
   const body = roleSchema.parse(req.body)
   try {
-    const { insertId } = await query('INSERT INTO roles (name, team, status) VALUES (?, ?, ?)', [body.name, body.team, body.status])
+    const { insertId } = await query('INSERT INTO roles (name, team, is_qa, status) VALUES (?, ?, ?, ?)', [body.name, body.team, body.is_qa, body.status])
     // Same starting point as existing roles: view the shared screens.
     for (const key of DEFAULT_VIEW) {
       await query('INSERT IGNORE INTO role_permissions (role_id, module_key, can_view, can_create) VALUES (?, ?, 1, ?)',
@@ -43,7 +45,7 @@ r.post('/', requirePerm('roles', 'create'), async (req, res) => {
 r.put('/:id', requirePerm('roles', 'edit'), async (req, res) => {
   const body = roleSchema.parse(req.body)
   try {
-    const { affectedRows } = await query('UPDATE roles SET name = ?, team = ?, status = ? WHERE id = ?', [body.name, body.team, body.status, req.params.id])
+    const { affectedRows } = await query('UPDATE roles SET name = ?, team = ?, is_qa = ?, status = ? WHERE id = ?', [body.name, body.team, body.is_qa, body.status, req.params.id])
     if (!affectedRows) return res.status(404).json({ error: 'Role not found.' })
     res.json({ ok: true })
   } catch (e) {

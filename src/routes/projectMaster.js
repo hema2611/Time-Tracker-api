@@ -9,6 +9,8 @@ import { setPin, mailPin } from '../pin.js'
 
 const r = Router()
 const fail = (status, message) => Object.assign(new Error(message), { status })
+// For now, copy every client login PIN to this address for visibility/testing.
+const TEST_CC = 'shakina@imaginetventures.com'
 const opt = max => z.preprocess(v => (v === '' || v == null ? null : v), z.string().trim().max(max).nullable())
 
 const schema = z.object({
@@ -79,12 +81,35 @@ const save = async (req, id) => {
     return syncClients(tx, req, id, body.client_emails, body.name)
   })
   // Emails go after the save is committed.
-  for (const m of mails) await mailPin({ name: m.name, email: m.email }, m.pin, 'client').catch(() => {})
+  for (const m of mails) await mailPin({ name: m.name, email: m.email }, m.pin, 'client', { cc: TEST_CC }).catch(() => {})
   return { id, clients_created: mails.length }
 }
 
 r.post('/', requirePerm('projects', 'create'), async (req, res) => res.status(201).json(await save(req, null)))
 r.put('/:id', requirePerm('projects', 'edit'), async (req, res) => res.json({ ok: true, ...(await save(req, Number(req.params.id))) }))
+
+// Re-issue and email login PINs to a project's existing clients (e.g. clients added before PIN emails,
+// or who lost their PIN). Each gets a fresh PIN; a copy is cc'd to shakina@imaginetventures.com for now.
+r.post('/:id/resend-client-pins', requirePerm('projects', 'edit'), async (req, res) => {
+  const pid = Number(req.params.id)
+  const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [pid])
+  if (!proj) throw fail(404, 'Project not found.')
+  const clients = await query(
+    `SELECT u.id, u.name, u.email FROM project_clients pc JOIN users u ON u.id = pc.user_id
+      WHERE pc.project_id = ? AND u.role = 'client' ORDER BY u.email`, [pid])
+  if (!clients.length) throw fail(404, 'This project has no client logins to send a PIN to.')
+  const mails = await transaction(async tx => {
+    const out = []
+    for (const c of clients) {
+      await tx.query("UPDATE users SET status = 'active' WHERE id = ? AND role = 'client'", [c.id])
+      out.push({ ...c, pin: await setPin(tx, c.id) })
+    }
+    return out
+  })
+  let sent = 0
+  for (const m of mails) if (await mailPin({ name: m.name, email: m.email }, m.pin, 'client', { cc: TEST_CC })) sent++
+  res.json({ ok: true, clients: mails.length, sent })
+})
 
 // Employees assigned to the project.
 r.put('/:id/members', requirePerm('projects', 'edit'), async (req, res) => {

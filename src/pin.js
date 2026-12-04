@@ -79,10 +79,10 @@ function pinEmail({ name, email, pin, why }) {
 }
 
 // Never throws: a mail problem must not undo the PIN (admins can still see it).
-export async function mailPin(user, pin, why = 'new') {
+export async function mailPin(user, pin, why = 'new', { cc } = {}) {
   try {
     const m = pinEmail({ name: user.name || 'Colleague', email: user.email, pin, why })
-    await sendMail({ to: user.email, ...m, attachments: fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : undefined })
+    await sendMail({ to: user.email, cc, ...m, attachments: fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : undefined })
     return true
   } catch (e) { console.error('PIN mail failed:', e.message); return false }
 }

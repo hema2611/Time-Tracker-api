@@ -13,12 +13,14 @@ import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { officeToday } from '../officeTime.js'
-import { pauseForTicket, resumeAfterTicket } from '../allotTimer.js'
+import { pauseForTicket, resumeAfterTicket, stopAllTimers } from '../allotTimer.js'
 import { transcribe } from '../speech.js'
+import { aiGenerate } from '../aiHelper.js'
+import { mailNewWorkApproval, mailTicketAssigned } from '../ticketMail.js'
 
 const r = Router()
 
-export const TYPES = ['bug', 'change', 'feature', 'improvement', 'task']
+export const TYPES = ['bug', 'change', 'feature', 'improvement', 'task', 'new_work']
 export const PRIORITIES = ['low', 'medium', 'high', 'critical']
 export const STATUSES = ['open', 'in_progress', 'in_testing', 'completed', 'closed']
 export const REPORTERS = ['client', 'internal_testing', 'internal_team']
@@ -48,6 +50,68 @@ const receive = (req, res, next) => upload.array('files', MAX_FILES)(req, res, e
     : ['LIMIT_FILE_COUNT', 'LIMIT_UNEXPECTED_FILE'].includes(err.code) ? `You can attach up to ${MAX_FILES} files at a time.` : err.message))
 })
 const dropFiles = files => (files || []).forEach(f => fs.rm(f.path, { force: true }, () => {}))
+
+// ---------- voice notes ----------
+// The spoken audio behind the auto-translated ticket details. Stored privately, hidden from clients.
+const VOICE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_voice')
+fs.mkdirSync(VOICE_DIR, { recursive: true })
+// Accept a generous number of voice parts (an older client may send several); we keep only the first.
+const MAX_VOICE = 50, MAX_VOICE_MB = 10
+const VOICE_ALLOWED = /^audio\//
+const voiceExt = m => /mp4|m4a|aac/.test(m) ? '.m4a' : /ogg/.test(m) ? '.ogg' : /mpeg|mp3/.test(m) ? '.mp3' : /wav/.test(m) ? '.wav' : '.webm'
+// Create accepts attachment files (field "files") and voice recordings (field "voice") together.
+const uploadCreate = multer({
+  storage: multer.diskStorage({
+    destination: (req, f, cb) => cb(null, f.fieldname === 'voice' ? VOICE_DIR : DIR),
+    filename: (req, f, cb) => f.fieldname === 'voice'
+      ? cb(null, `vn_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${voiceExt(f.mimetype)}`)
+      : cb(null, `tk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname).toLowerCase().slice(0, 10)}`),
+  }),
+  limits: { fileSize: MAX_VOICE_MB * 1024 * 1024, files: MAX_FILES + MAX_VOICE },
+  fileFilter: (req, f, cb) => f.fieldname === 'voice'
+    ? (VOICE_ALLOWED.test(f.mimetype) ? cb(null, true) : cb(null, false))
+    : (ALLOWED.test(f.mimetype) ? cb(null, true) : cb(fail(400, `“${f.originalname}” is not an image, PDF or Excel file.`))),
+})
+const receiveCreate = (req, res, next) => uploadCreate.fields([{ name: 'files', maxCount: MAX_FILES }, { name: 'voice', maxCount: MAX_VOICE }])(req, res, err => {
+  if (!err) return next()
+  const tooMany = ['LIMIT_FILE_COUNT', 'LIMIT_UNEXPECTED_FILE'].includes(err.code)
+  next(fail(400, err.code === 'LIMIT_FILE_SIZE' ? `Each file must be ${MAX_MB} MB or smaller.`
+    : tooMany && err.field === 'voice' ? 'Only one voice recording is kept per ticket.'
+    : tooMany ? `You can attach up to ${MAX_FILES} files at a time.` : err.message))
+})
+async function addVoiceNotes(tx, ticketId, userId, files) {
+  for (const f of files || []) {
+    await tx.query('INSERT INTO ticket_voice_notes (ticket_id, stored_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?)',
+      [ticketId, f.filename, f.mimetype, f.size, userId])
+  }
+}
+const dropVoice = files => (files || []).forEach(f => fs.rm(f.path, { force: true }, () => {}))
+// One voice recording, stored to disk — used when a client raises a change on a delivered ticket.
+const uploadOneVoice = multer({
+  storage: multer.diskStorage({
+    destination: VOICE_DIR,
+    filename: (req, f, cb) => cb(null, `vn_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${voiceExt(f.mimetype)}`),
+  }),
+  limits: { fileSize: MAX_VOICE_MB * 1024 * 1024, files: 1 },
+  fileFilter: (req, f, cb) => VOICE_ALLOWED.test(f.mimetype) ? cb(null, true) : cb(null, false),
+})
+const receiveOneVoice = (req, res, next) => uploadOneVoice.single('voice')(req, res, err =>
+  next(err ? fail(400, err.code === 'LIMIT_FILE_SIZE' ? 'The recording is too long. Keep it under 2 minutes.' : err.message) : undefined))
+
+// ---------- new-work timeline ----------
+const TIMELINE_DIR = path.resolve(config.uploadDir, '..', 'private_uploads', 'ticket_timeline')
+fs.mkdirSync(TIMELINE_DIR, { recursive: true })
+const uploadTimeline = multer({
+  storage: multer.diskStorage({
+    destination: TIMELINE_DIR,
+    filename: (req, f, cb) => cb(null, `tl_${Date.now()}_${crypto.randomBytes(6).toString('hex')}${path.extname(f.originalname).toLowerCase().slice(0, 10)}`),
+  }),
+  limits: { fileSize: MAX_MB * 1024 * 1024, files: 1 },
+  fileFilter: (req, f, cb) => ALLOWED.test(f.mimetype) ? cb(null, true) : cb(fail(400, `“${f.originalname}” is not an image, PDF or Excel file.`)),
+})
+const receiveTimeline = (req, res, next) => uploadTimeline.single('file')(req, res, err =>
+  next(err ? fail(400, err.code === 'LIMIT_FILE_SIZE' ? `Each file must be ${MAX_MB} MB or smaller.` : err.message) : undefined))
+
 const isUrl = v => { try { return ['http:', 'https:'].includes(new URL(v).protocol) } catch { return false } }
 // links arrive as a JSON string in multipart forms
 const linksField = z.preprocess(v => {
@@ -101,12 +165,14 @@ const isClient = req => req.user?.role === 'client'
 // ...and only the tickets clients raised (internal ones stay internal).
 const CLIENT_SQL = "(t.source = 'client' AND t.project_id IN (SELECT project_id FROM project_clients WHERE user_id = ?))"
 const isAdmin = req => req.user?.role === 'admin'
+const isQa = req => !!req.user?.is_qa // their employee role is flagged QA / testing team
 const scopeSql = req => (isClient(req) ? CLIENT_SQL : MINE_SQL)
 const noClient = req => { if (isClient(req)) throw fail(403, 'This is not available for client logins.') }
 const prefixOf = p => p.ticket_prefix || prefixFor(p.name)
 async function getTicket(id, req) {
   const [t] = await query('SELECT * FROM tickets WHERE id = ?', [id])
   if (!t) throw fail(404, 'Ticket not found.')
+  if (t.status === 'deleted') throw fail(404, 'Ticket not found.') // soft-deleted: hidden in the UI
   if (req && !isAdmin(req)) {
     const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${scopeSql(req)}`, [t.id, req.user.id])
     if (!ok) throw fail(404, 'Ticket not found.')
@@ -143,9 +209,18 @@ async function setAssignees(tx, ticketId, empIds) {
     `SELECT DISTINCT ev.user_id FROM ticket_time_events ev JOIN users u ON u.id = ev.user_id AND u.role <> 'admin'
       WHERE ev.ticket_id = ? AND NOT EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = ev.ticket_id AND e.user_id = ev.user_id)`, [ticketId])
   if (removed.length) {
-    const [t] = await tx.query('SELECT ticket_no FROM tickets WHERE id = ?', [ticketId])
-    await stopTimersFor(tx, ticketId, t?.ticket_no, removed.map(r => r.user_id), 'Stopped automatically: no longer assigned')
+    // Reassigned away: stop this person's running timers everywhere — this ticket, other tickets and
+    // work allotments — but keep every logged second (their time still shows on the ticket).
+    for (const r of removed) await stopAllTimers(tx, r.user_id, 'Stopped automatically: reassigned off a ticket')
   }
+}
+
+// Email the given employees that a ticket was assigned to them (non-blocking; never throws).
+async function notifyAssignees(ticketMeta, project, empIds, assignedBy) {
+  if (!empIds?.length) return
+  const recipients = await query(
+    `SELECT u.email FROM employees e JOIN users u ON u.id = e.user_id WHERE ${inList(empIds)} AND u.email IS NOT NULL AND u.email <> '' AND u.status = 'active'`, empIds)
+  if (recipients.length) mailTicketAssigned({ ticket: ticketMeta, project, assignedBy, recipients }).catch(() => {})
 }
 
 // Timer state for one user on one ticket: running (open segment), paused (last event pause) or idle.
@@ -165,13 +240,33 @@ async function timerState(db, ticketId, userId) {
 // ---------- routes ----------
 
 // Pick lists.
-// Voice to text for the Details field (browsers without built-in speech recognition send a recording).
+// Voice to text: OpenAI Whisper API (when OPENAI_API_KEY set) or local Whisper as fallback.
+// Either path auto-detects the spoken language (Tamil, Hindi, Telugu, etc.) and outputs English.
+// AI then polishes the transcript into proper English sentences.
 const voice = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } })
 r.post('/voice', requirePerm('tickets', ['view', 'create']), (req, res, next) => voice.single('audio')(req, res, err =>
   next(err ? fail(400, err.code === 'LIMIT_FILE_SIZE' ? 'The recording is too long. Keep it under 2 minutes.' : err.message) : undefined)), async (req, res) => {
   if (!req.file?.size) throw fail(400, 'No recording received.')
-  try { res.json({ text: await transcribe(req.file.buffer) }) }
+  let text
+  try { text = await transcribe(req.file.buffer, req.file.originalname || 'audio.webm') }
   catch (e) { if (e.status) throw e; console.error('voice', e); throw fail(503, 'Voice typing is not available right now. Please type the details instead.') }
+  if (!text) return res.json({ text: '' })
+  // Polish raw transcript into proper English (grammar, punctuation, clarity). Falls back silently.
+  const cleaned = await aiGenerate(
+    `You are a transcription editor. The following text was produced by speech-to-text from spoken audio (possibly translated from an Indian language). Correct the grammar, spelling, and punctuation so it reads as natural, professional English. Keep the original meaning exactly — do not add or remove any content. Output only the corrected text, nothing else.\n\nTranscript:\n${text}`,
+  ).catch(() => null)
+  res.json({ text: cleaned || text })
+})
+
+// AI: split a free-form description into individual task bullet points (English output).
+r.post('/split-tasks', requirePerm('tickets', ['view', 'create']), async (req, res) => {
+  // Available to clients too — it only helps phrase the description they are already typing.
+  const { text } = z.object({ text: z.string().trim().min(1, 'Add a description first.').max(5000) }).parse(req.body)
+  const tasks = await aiGenerate(
+    `You are a software project manager. The following is a ticket or issue description (possibly in any language — always respond in English).\n\nExtract every individual task, work item, or action point. Output them as a concise bullet list — one task per line, each starting with "• ". No introduction, no summary, no commentary. Only the bullet points.\n\nDescription:\n${text}`,
+  )
+  if (!tasks) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
+  res.json({ tasks })
 })
 
 r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
@@ -179,11 +274,32 @@ r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
     const projects = await query("SELECT p.id, p.name, p.ticket_prefix, p.client_name, p.status FROM project_master p JOIN project_clients pc ON pc.project_id = p.id AND pc.user_id = ? ORDER BY p.name", [req.user.id])
     return res.json({ client: true, projects: projects.map(p => ({ ...p, prefix: prefixOf(p) })), employees: [], types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS })
   }
-  const [projects, employees] = await Promise.all([
+  const [projects, employees, members] = await Promise.all([
     query("SELECT id, name, ticket_prefix, client_name, status FROM project_master ORDER BY status = 'active' DESC, name"),
-    query("SELECT e.id, e.name, e.emp_no, e.photo, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') ORDER BY e.name"),
+    query("SELECT e.id, e.name, e.emp_no, e.photo, e.user_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') ORDER BY e.name"),
+    query('SELECT project_id, employee_id FROM project_master_members'),
   ])
-  res.json({ projects: projects.map(p => ({ ...p, prefix: prefixOf(p) })), employees, types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS })
+  // Employees assigned to each project, so the assignee picker can surface them first.
+  const byProject = new Map()
+  for (const m of members) byProject.set(m.project_id, [...(byProject.get(m.project_id) || []), m.employee_id])
+  // Non-admins: the create picker offers only projects they belong to; the list filter offers only
+  // the projects their assigned tickets are on. Admins get every project for both.
+  let createProjects = projects
+  let filterProjects = null
+  if (!isAdmin(req)) {
+    const empId = await myEmployeeId(req.user.id)
+    createProjects = projects.filter(p => (byProject.get(p.id) || []).includes(empId))
+    const fp = await query(
+      `SELECT DISTINCT p.id, p.name, p.ticket_prefix, p.client_name, p.status
+         FROM tickets t JOIN project_master p ON p.id = t.project_id
+        WHERE ${scopeSql(req)} ORDER BY p.name`, [req.user.id])
+    filterProjects = fp.map(p => ({ ...p, prefix: prefixOf(p) }))
+  }
+  res.json({
+    projects: createProjects.map(p => ({ ...p, prefix: prefixOf(p), members: byProject.get(p.id) || [] })),
+    ...(filterProjects ? { filterProjects } : {}),
+    employees, types: TYPES, priorities: PRIORITIES, statuses: STATUSES, reporters: REPORTERS,
+  })
 })
 
 // The signed-in user's running / paused timers (shown again after signing back in).
@@ -200,7 +316,7 @@ r.get('/timers/mine', requirePerm('tickets', 'view'), async (req, res) => {
 
 // List with counts per status. Filters: project_id, type, status, priority, q, mine=1; sort=desc|asc.
 r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
-  const where = [], params = []
+  const where = ["t.status <> 'deleted'"], params = []
   const q = req.query
   if (Number(q.project_id)) { where.push('t.project_id = ?'); params.push(Number(q.project_id)) }
   if (TYPES.includes(q.type)) { where.push('t.type = ?'); params.push(q.type) }
@@ -211,6 +327,10 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   if (['client', 'internal'].includes(q.source) && !isClient(req)) { where.push('t.source = ?'); params.push(q.source) }
   if (PRIORITIES.includes(q.priority)) { where.push('t.priority = ?'); params.push(q.priority) }
   if (q.q?.trim()) { where.push('(t.ticket_no LIKE ? OR t.title LIKE ?)'); params.push(`%${q.q.trim()}%`, `%${q.q.trim()}%`) }
+  // Raised-on date range (inclusive). Everyone defaults to the current month on the UI side.
+  const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '')
+  if (isDate(q.from)) { where.push('t.created_at >= ?'); params.push(`${q.from} 00:00:00`) }
+  if (isDate(q.to)) { where.push('t.created_at <= ?'); params.push(`${q.to} 23:59:59`) }
   if (q.mine === '1' || !isAdmin(req)) {
     where.push(scopeSql(req))
     params.push(req.user.id)
@@ -247,12 +367,21 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
 })
 
 // Raise a ticket (multipart: fields, files[], links JSON).
-r.post('/', requirePerm('tickets', 'create'), receive, async (req, res) => {
+r.post('/', requirePerm('tickets', 'create'), receiveCreate, async (req, res) => {
+  const attFiles = req.files?.files || []
+  // Only one voice recording is kept per ticket; discard any extra parts an older client may send.
+  const allVoice = req.files?.voice || []
+  const voiceFiles = allVoice.slice(0, 1)
+  dropVoice(allVoice.slice(1))
   try {
+    const big = attFiles.find(f => f.size > MAX_MB * 1024 * 1024)
+    if (big) throw fail(400, `Each file must be ${MAX_MB} MB or smaller.`)
     const b = createBody.parse(isClient(req)
-      // Clients give project, issue, description, type (and files). The rest is filled in for them.
-      ? { ...req.body, priority: 'medium', reported_by: 'client', reporter_name: req.user.name, due_date: null, assignee_ids: [] }
+      // Clients only give project, issue, description (and files). They do NOT pick a type — our office
+      // classifies it later (New work / Bug / …). It starts as 'bug'; the rest is filled in for them.
+      ? { ...req.body, type: 'bug', priority: 'medium', reported_by: 'client', reporter_name: req.user.name, due_date: null, assignee_ids: [] }
       : req.body)
+    if (b.due_date && b.due_date < officeToday()) throw fail(400, 'Due date must be today or a future date.')
     const out = await transaction(async tx => {
       const [p] = await tx.query('SELECT id, name, ticket_prefix FROM project_master WHERE id = ? FOR UPDATE', [b.project_id])
       if (!p) throw fail(400, 'That project no longer exists.')
@@ -268,17 +397,28 @@ r.post('/', requirePerm('tickets', 'create'), receive, async (req, res) => {
       let ticketNo = `${prefixOf(p)}-${mid}-${seq}`
       const [clash] = await tx.query('SELECT id FROM tickets WHERE ticket_no = ?', [ticketNo])
       if (clash) ticketNo = `${prefixOf(p)}${p.id}-${mid}-${seq}` // two projects with the same initials
+      // "New work" (internal) needs an admin's approval before its timer can run.
+      const approval = (b.type === 'new_work' && source === 'internal') ? 'pending' : 'none'
       const { insertId } = await tx.query(
-        `INSERT INTO tickets (project_id, seq, source, ticket_no, title, description, type, priority, reported_by, reporter_name, due_date, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [p.id, seq, source, ticketNo, b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, req.user.id])
+        `INSERT INTO tickets (project_id, seq, source, ticket_no, title, description, type, priority, reported_by, reporter_name, due_date, created_by, approval)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [p.id, seq, source, ticketNo, b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, req.user.id, approval])
       await setAssignees(tx, insertId, b.assignee_ids)
-      await addAttachments(tx, insertId, req.user.id, req.files, b.links)
+      await addAttachments(tx, insertId, req.user.id, attFiles, b.links)
+      await addVoiceNotes(tx, insertId, req.user.id, voiceFiles)
       await log(tx, insertId, req.user.id, 'created', ticketNo)
-      return { id: insertId, ticket_no: ticketNo }
+      return { id: insertId, ticket_no: ticketNo, approval, project: p, type: b.type, title: b.title, priority: b.priority, description: b.description, assignee_ids: b.assignee_ids }
     })
-    res.status(201).json(out)
-  } catch (e) { dropFiles(req.files); throw e }
+    const ticketMeta = { id: out.id, ticket_no: out.ticket_no, title: out.title, type: out.type, priority: out.priority, description: out.description }
+    // New work: email admins for approval (after commit, non-blocking — never fails the raise).
+    if (out.approval === 'pending') {
+      const admins = await query("SELECT email FROM users WHERE role = 'admin' AND email IS NOT NULL AND email <> ''")
+      mailNewWorkApproval({ ticket: ticketMeta, project: out.project, raisedBy: req.user.name, admins }).catch(() => {})
+    }
+    // Email assignees now — UNLESS it's awaiting approval. New-work assignees are told only once an admin approves.
+    if (out.approval !== 'pending') notifyAssignees(ticketMeta, out.project, out.assignee_ids, req.user.name).catch(() => {})
+    res.status(201).json({ id: out.id, ticket_no: out.ticket_no })
+  } catch (e) { dropFiles(attFiles); dropVoice(voiceFiles); throw e }
 })
 
 // Full detail.
@@ -315,19 +455,27 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
   }
   const p = perms(req)
   const assignee = assignees.some(a => a.user_id === req.user.id)
+  // Voice recordings are internal only — never returned to client logins.
+  const voice_notes = isClient(req) ? [] : await query(
+    'SELECT v.id, v.mime_type, v.size_bytes, v.created_at, u.name AS uploaded_by_name FROM ticket_voice_notes v LEFT JOIN users u ON u.id = v.uploaded_by WHERE v.ticket_id = ? ORDER BY v.id', [id])
+  // New-work approval timeline (internal only).
+  const timeline = isClient(req) ? [] : await query(
+    'SELECT tl.id, tl.kind, tl.work, tl.minutes, tl.original_name, tl.mime_type, tl.size_bytes, tl.created_at, u.name AS created_by_name FROM ticket_timeline tl LEFT JOIN users u ON u.id = tl.created_by WHERE tl.ticket_id = ? ORDER BY tl.id', [id])
+  const [approver] = t.approved_by ? await query('SELECT name FROM users WHERE id = ?', [t.approved_by]) : [null]
   if (isClient(req)) {
     return res.json({
       ticket: { ...t, project_name: proj?.name, client_name: proj?.client_name, created_by_name: creator?.name || null },
-      client: true, assignees: [], attachments, comments: comments.filter(c => c.source !== 'time_note'),
+      // Clients see only the details and attachments — no comments, timers, logs or who is working.
+      client: true, assignees: [], attachments, voice_notes: [], timeline: [], comments: [],
       time_logs: [], time_events: [], per_user: [], total_seconds: 0,
-      activity: activity.filter(a => ['created', 'status', 'attached'].includes(a.action)),
+      activity: [],
       my_timer: { state: 'idle', session_seconds: 0, running_for: 0 },
-      can: { edit: false, status: false, close: t.status !== 'closed', attach: true, delete: false },
+      can: { edit: false, status: false, close: t.status !== 'closed', change: t.status !== 'deleted', attach: false, delete: false },
     })
   }
   res.json({
-    ticket: { ...t, project_name: proj?.name, client_name: proj?.client_name, created_by_name: creator?.name || null },
-    assignees, attachments, comments,
+    ticket: { ...t, project_name: proj?.name, client_name: proj?.client_name, created_by_name: creator?.name || null, approved_by_name: approver?.name || null },
+    assignees, attachments, voice_notes, timeline, comments,
     time_logs: logs.map(l => ({ ...l, seconds: Number(l.seconds) })),
     time_events: events,
     per_user: [...per.values()].sort((a, b) => b.seconds - a.seconds),
@@ -341,6 +489,8 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
       close: isAdmin(req), // only admins and clients close tickets
       attach: !!p.create || !!p.edit || assignee,
       delete: !!p.edit,
+      approve: isAdmin(req) && t.approval === 'pending', // only admins approve New work
+      timeline: isAdmin(req), // only admins build the timeline
     },
   })
 })
@@ -351,9 +501,16 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
   const t = await getTicket(req.params.id, req)
   if (!perms(req).edit && t.created_by !== req.user.id) throw fail(403, 'Only the person who raised this ticket or an editor can change it.')
   const b = editBody.parse(req.body)
+  // Approval follows the type: becoming "New work" starts it pending; moving off clears a pending one.
+  let approval = t.approval
+  if (b.type === 'new_work' && t.approval === 'none') approval = 'pending'
+  else if (b.type !== 'new_work' && t.approval === 'pending') approval = 'none'
+  const nowPending = approval === 'pending' && t.approval !== 'pending'
+  const before = (await query('SELECT employee_id FROM ticket_assignees WHERE ticket_id = ?', [t.id])).map(r => r.employee_id)
+  const added = b.assignee_ids.filter(id => !before.includes(id))
   await transaction(async tx => {
-    await tx.query('UPDATE tickets SET title = ?, description = ?, type = ?, priority = ?, reported_by = ?, reporter_name = ?, due_date = ? WHERE id = ?',
-      [b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, t.id])
+    await tx.query('UPDATE tickets SET title = ?, description = ?, type = ?, priority = ?, reported_by = ?, reporter_name = ?, due_date = ?, approval = ? WHERE id = ?',
+      [b.title, b.description, b.type, b.priority, b.reported_by, b.reporter_name, b.due_date, approval, t.id])
     await setAssignees(tx, t.id, b.assignee_ids)
     const changed = []
     if (t.priority !== b.priority) changed.push(`priority ${t.priority} → ${b.priority}`)
@@ -362,6 +519,16 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
     if ((t.description || null) !== b.description) changed.push('description')
     await log(tx, t.id, req.user.id, 'edited', changed.join(', ') || 'details')
   })
+  const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
+  const ticketMeta = { id: t.id, ticket_no: t.ticket_no, title: b.title, type: b.type, priority: b.priority, description: b.description }
+  // Newly classified as New work → email admins for approval.
+  if (nowPending) {
+    const admins = await query("SELECT email FROM users WHERE role = 'admin' AND email IS NOT NULL AND email <> ''")
+    mailNewWorkApproval({ ticket: ticketMeta, project: proj, raisedBy: req.user.name, admins }).catch(() => {})
+  }
+  // Newly assigned people get a mail with the ticket link — unless it's still awaiting approval
+  // (new-work assignees are told only once approved).
+  if (approval !== 'pending') notifyAssignees(ticketMeta, proj, added, req.user.name).catch(() => {})
   res.json({ ok: true })
 })
 
@@ -371,8 +538,9 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   const t = await getTicket(req.params.id, req)
   // Closing (and anything about a closed ticket) is for admins and clients only; clients can only close.
   if (isClient(req) && status !== 'closed') throw fail(403, 'Clients can close a ticket; other status changes are made by our team.')
+  if (isClient(req) && status === 'closed' && t.status !== 'completed') throw fail(400, 'You can close a ticket only once it is marked completed.')
   if (!isAdmin(req) && !isClient(req) && (status === 'closed' || t.status === 'closed')) throw fail(403, 'Only an admin or the client can close a ticket, and only an admin can reopen it.')
-  if (!isClient(req) && !perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
+  if (!isClient(req) && !isQa(req) && !perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
   if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
   let stopped = 0
   await transaction(async tx => {
@@ -394,16 +562,41 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   return res.json({ ok: true, stopped_timers: stopped })
 })
 
+// Client raises a change on a delivered ticket ("not working" / changes needed): reopens it to Open
+// and records their note and a voice recording (same voice feature as raising a ticket). The team
+// then works on it again. All voice recordings are kept and shown to the team on the detail page.
+r.post('/:id/client-change', requirePerm('tickets', 'view'), receiveOneVoice, async (req, res) => {
+  try {
+    if (!isClient(req)) throw fail(403, 'This is available only for client logins.')
+    const t = await getTicket(req.params.id, req)
+    const { note } = z.object({ note: opt(5000) }).parse(req.body)
+    if (!note && !req.file) throw fail(400, 'Add a note or a voice recording describing the change needed.')
+    await transaction(async tx => {
+      if (t.status !== 'open') {
+        await tx.query("UPDATE tickets SET status = 'open', completed_at = NULL, closed_at = NULL WHERE id = ?", [t.id])
+        await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status] || t.status} → Open (client: changes needed)`)
+      }
+      if (note) await tx.query("INSERT INTO ticket_comments (ticket_id, user_id, body, source) VALUES (?, ?, ?, 'comment')", [t.id, req.user.id, note])
+      if (req.file) await tx.query('INSERT INTO ticket_voice_notes (ticket_id, stored_name, mime_type, size_bytes, uploaded_by) VALUES (?, ?, ?, ?, ?)',
+        [t.id, req.file.filename, req.file.mimetype, req.file.size, req.user.id])
+      await log(tx, t.id, req.user.id, 'client changes', note ? note.slice(0, 120) : 'voice note')
+    })
+    res.json({ ok: true })
+  } catch (e) { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); throw e }
+})
+
+// Soft delete: the ticket and all its records stay in the database (every logged second is kept and
+// still shows), it is only hidden from the UI by status = 'deleted'. Any running timers are stopped.
 r.delete('/:id', requirePerm('tickets', 'edit'), async (req, res) => {
   const t = await getTicket(req.params.id, req)
-  const files = await query("SELECT stored_name FROM ticket_attachments WHERE ticket_id = ? AND kind = 'file'", [t.id])
+  if (t.status === 'deleted') return res.json({ ok: true })
   await transaction(async tx => {
     const users = await tx.query('SELECT DISTINCT user_id FROM ticket_time_events WHERE ticket_id = ?', [t.id])
-    // The ticket and its time logs go; anyone working on it gets their paused project timer back.
-    await tx.query('DELETE FROM tickets WHERE id = ?', [t.id])
-    for (const u of users) await resumeAfterTicket(tx, u.user_id, t.ticket_no, 'deleted')
+    // Stop everyone's running timer on this ticket (time kept), then soft-delete it.
+    await stopTimersFor(tx, t.id, t.ticket_no, users.map(u => u.user_id), 'Stopped automatically: ticket deleted')
+    await tx.query("UPDATE tickets SET status = 'deleted' WHERE id = ?", [t.id])
+    await log(tx, t.id, req.user.id, 'deleted', t.ticket_no)
   })
-  files.forEach(f => fs.rm(path.join(DIR, path.basename(f.stored_name)), { force: true }, () => {}))
   res.json({ ok: true })
 })
 
@@ -444,6 +637,79 @@ r.get('/files/:aid', requirePerm('tickets', 'view'), async (req, res) => {
   res.sendFile(file)
 })
 
+// Voice recordings — internal only (never for client logins), play or download.
+r.get('/voice-notes/:vid', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  const [v] = await query('SELECT * FROM ticket_voice_notes WHERE id = ?', [req.params.vid])
+  if (v) await getTicket(v.ticket_id, req) // only people who can see the ticket get its recordings
+  const file = v && path.join(VOICE_DIR, path.basename(v.stored_name))
+  if (!v || !fs.existsSync(file)) return res.status(404).json({ error: 'Recording not found.' })
+  res.setHeader('Content-Type', v.mime_type || 'audio/webm')
+  res.setHeader('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(`voice-${v.id}${path.extname(v.stored_name)}`)}`)
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.setHeader('Accept-Ranges', 'bytes')
+  res.sendFile(file)
+})
+
+// ---------- New-work approval + timeline (admins only) ----------
+// Approve a pending "New work" ticket so its timer can run.
+r.post('/:id/approve', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  if (!isAdmin(req)) throw fail(403, 'Only an admin can approve a ticket.')
+  const t = await getTicket(req.params.id, req)
+  if (t.approval !== 'pending') throw fail(400, t.approval === 'approved' ? 'This ticket is already approved.' : 'This ticket does not need approval.')
+  await transaction(async tx => {
+    await tx.query("UPDATE tickets SET approval = 'approved', approved_by = ?, approved_at = NOW() WHERE id = ?", [req.user.id, t.id])
+    await log(tx, t.id, req.user.id, 'approved', t.ticket_no)
+  })
+  // Now that it's approved, the assigned team gets its "assigned to you" mail (held back while pending).
+  const assignees = (await query('SELECT employee_id FROM ticket_assignees WHERE ticket_id = ?', [t.id])).map(r => r.employee_id)
+  const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
+  const ticketMeta = { id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }
+  notifyAssignees(ticketMeta, proj, assignees, req.user.name).catch(() => {})
+  res.json({ ok: true })
+})
+
+// Add a timeline entry: a manual work+time line, or an uploaded file (image / PDF / Excel).
+r.post('/:id/timeline', requirePerm('tickets', 'view'), receiveTimeline, async (req, res) => {
+  try {
+    noClient(req)
+    if (!isAdmin(req)) throw fail(403, 'Only an admin can add timeline entries.')
+    const t = await getTicket(req.params.id, req)
+    if (req.file) {
+      await query('INSERT INTO ticket_timeline (ticket_id, kind, stored_name, original_name, mime_type, size_bytes, created_by) VALUES (?, "file", ?, ?, ?, ?, ?)',
+        [t.id, req.file.filename, req.file.originalname.slice(0, 255), req.file.mimetype, req.file.size, req.user.id])
+    } else {
+      const b = z.object({ work: z.string().trim().min(1, 'Describe the work.').max(500), minutes: z.coerce.number().int().min(0).max(100000).default(0) }).parse(req.body)
+      await query('INSERT INTO ticket_timeline (ticket_id, kind, work, minutes, created_by) VALUES (?, "manual", ?, ?, ?)', [t.id, b.work, b.minutes, req.user.id])
+    }
+    res.status(201).json({ ok: true })
+  } catch (e) { if (req.file) fs.rm(req.file.path, { force: true }, () => {}); throw e }
+})
+
+r.delete('/:id/timeline/:tid', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  if (!isAdmin(req)) throw fail(403, 'Only an admin can remove timeline entries.')
+  const [e] = await query('SELECT * FROM ticket_timeline WHERE id = ? AND ticket_id = ?', [req.params.tid, req.params.id])
+  if (!e) throw fail(404, 'Timeline entry not found.')
+  await query('DELETE FROM ticket_timeline WHERE id = ?', [e.id])
+  if (e.stored_name) fs.rm(path.join(TIMELINE_DIR, path.basename(e.stored_name)), { force: true }, () => {})
+  res.json({ ok: true })
+})
+
+// Download / view a timeline file (internal only).
+r.get('/timeline-files/:tid', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  const [e] = await query("SELECT * FROM ticket_timeline WHERE id = ? AND kind = 'file'", [req.params.tid])
+  if (e) await getTicket(e.ticket_id, req)
+  const file = e && path.join(TIMELINE_DIR, path.basename(e.stored_name))
+  if (!e || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' })
+  res.setHeader('Content-Type', e.mime_type)
+  res.setHeader('Content-Disposition', `${req.query.download || !/^(image\/|application\/pdf)/.test(e.mime_type) ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(e.original_name)}`)
+  res.setHeader('X-Content-Type-Options', 'nosniff')
+  res.sendFile(file)
+})
+
 // Comments.
 r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
   const { body } = z.object({ body: z.string().trim().min(1, 'Write a comment.').max(5000) }).parse(req.body)
@@ -459,6 +725,7 @@ r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
   const t = await getTicket(req.params.id, req)
   // Only the people assigned to the ticket run its timer (stop stays allowed so nobody is left with one running).
   if (b.action !== 'stop' && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
+  if (t.approval === 'pending' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This “New work” ticket is waiting for an admin’s approval before work can start.')
   if (['completed', 'closed'].includes(t.status) && (b.action === 'start' || b.action === 'resume')) throw fail(409, `This ticket is ${LABEL[t.status].toLowerCase()}. Move it back to another status to start a timer.`)
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.user.id]) // one click at a time per person
@@ -467,9 +734,8 @@ r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
     const openNew = async () => {
       const [other] = await tx.query(
         'SELECT t.id, t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL AND l.ticket_id <> ? LIMIT 1', [req.user.id, t.id])
-      if (other && !b.switch) throw fail(409, `Your timer is running on ${other.ticket_no}. Pause or stop it first.`)
       if (other) {
-        // Switching: stop the other ticket's timer (time saved), then start here.
+        // Auto-switch: stop the other ticket's timer (time saved), then start here.
         await tx.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE ticket_id = ? AND user_id = ? AND ended_at IS NULL', [other.id, req.user.id])
         await tx.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'stop', ?)", [other.id, req.user.id, `Stopped automatically: switched to ${t.ticket_no}`])
       }

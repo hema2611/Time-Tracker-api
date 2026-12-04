@@ -16,13 +16,16 @@ export const signSession = user => jwt.sign({ uid: user.id }, config.jwtSecret, 
 export const publicUser = u => ({
   id: u.id, name: u.name, email: u.email, role: u.role,
   clientAccess: u.client_access, mustChangePassword: !!u.must_change_password,
+  isQa: !!u.is_qa, // their employee role is flagged as QA / testing team
 })
 
 // The user is re-read on every request, so deactivating someone takes effect immediately.
 export async function requireAuth(req, res, next) {
   try {
     const { uid, iat } = jwt.verify(req.cookies?.[COOKIE] || '', config.jwtSecret)
-    const [user] = await query('SELECT * FROM users WHERE id = ?', [uid])
+    const [user] = await query(
+      `SELECT u.*, (SELECT COALESCE(r.is_qa, 0) FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = u.id LIMIT 1) AS is_qa
+         FROM users u WHERE u.id = ?`, [uid])
     if (!user || user.status !== 'active') throw new Error('inactive')
     // A password reset or change signs out every session started before it (times are UTC).
     if (user.password_changed_at && iat * 1000 < Date.parse(user.password_changed_at.replace(' ', 'T') + 'Z')) throw new Error('old session')

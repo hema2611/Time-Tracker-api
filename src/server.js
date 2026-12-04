@@ -25,6 +25,7 @@ import projectRepoRoutes from './routes/projectRepositories.js'
 import reimbursementRoutes from './routes/reimbursements.js'
 import workAllotmentRoutes from './routes/workAllotments.js'
 import ticketRoutes from './routes/tickets.js'
+import { closeStaleTimers } from './closeStaleTimers.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -67,9 +68,9 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }))
 app.use((err, req, res, next) => {
   if (err instanceof ZodError) return res.status(400).json({ error: err.issues[0]?.message || 'Check the details and try again.' })
   if (err instanceof multer.MulterError) return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'The file is too large (max 2 MB).' : 'Upload failed.' })
-  if (err.status && err.status < 500) return res.status(err.status).json({ error: err.message })
+  if (err.status && err.status < 600) return res.status(err.status).json({ error: err.message })
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Bad request.' })
-  console.error(err)
+  console.error('UNHANDLED ERR status=%s message=%s', err.status, err.message, err)
   // Also kept in logs/errors.log (git-ignored) so problems can be looked at after the fact.
   try { fs.mkdirSync('logs', { recursive: true }); fs.appendFileSync('logs/errors.log', `${new Date().toISOString()} ${req.method} ${req.originalUrl} user=${req.user?.id || '-'}
 ${err.stack || err}
@@ -78,6 +79,10 @@ ${err.stack || err}
   res.status(500).json({ error: 'Something went wrong. Please try again.' })
 })
 
-const server = app.listen(config.port, () => { console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`); import('./speech.js').then(m => m.warmUp()) })
+const server = app.listen(config.port, () => {
+  console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`)
+  import('./speech.js').then(m => m.warmUp())
+  closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
+})
 // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
 import('./agentSockets.js').then(m => m.attach(server))

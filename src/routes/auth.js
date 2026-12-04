@@ -19,7 +19,8 @@ r.post('/login', async (req, res) => {
   const { password } = z.object({ password: z.string() }).parse(req.body)
   if (!isPin(password)) return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
   const [user] = await query(
-    "SELECT * FROM users WHERE login_pin = ? AND status = 'active'", [password])
+    `SELECT u.*, (SELECT COALESCE(r.is_qa, 0) FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = u.id LIMIT 1) AS is_qa
+       FROM users u WHERE u.login_pin = ? AND u.status = 'active'`, [password])
   // The readable copy finds the person; the hashed one must agree.
   const ok = user?.password_hash && await bcrypt.compare(password, user.password_hash)
   if (!ok) {
