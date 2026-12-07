@@ -11,7 +11,7 @@ import {
 } from '@simplewebauthn/server'
 import config from '../config.js'
 import { query, audit } from '../db.js'
-import { COOKIE, cookieOptions, signSession, publicUser, requireAuth } from '../middleware/auth.js'
+import { COOKIE, cookieOptions, signSession, newSessionToken, publicUser, requireAuth } from '../middleware/auth.js'
 
 const r = Router()
 const db = { query }
@@ -133,10 +133,12 @@ r.post('/login/verify', loginLimit, async (req, res) => {
   if (!v.verified) return fail()
   await query('UPDATE webauthn_credentials SET counter = ?, last_used_at = UTC_TIMESTAMP() WHERE id = ?', [v.authenticationInfo.newCounter, cred.id])
   const [user] = await query('SELECT * FROM users WHERE id = ?', [cred.user_id])
-  await query('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id])
+  // Fresh session id replaces any previous one: one live device per user (see login in auth.js).
+  const sid = newSessionToken()
+  await query('UPDATE users SET last_login_at = NOW(), session_token = ? WHERE id = ?', [sid, user.id])
   req.user = user
   await audit(db, req, 'login', 'user', user.id, { method: 'fingerprint' })
-  res.cookie(COOKIE, signSession(user), cookieOptions).json({ user: publicUser(user) })
+  res.cookie(COOKIE, signSession(user, sid), cookieOptions).json({ user: publicUser(user) })
 })
 
 export default r
