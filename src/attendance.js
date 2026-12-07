@@ -310,15 +310,17 @@ export function patternFlags(events, day) {
   }
 
   // Unproductive sites/apps over the daily limit.
-  if (day.unproductiveMinutes >= unproductiveLimitMinutes) {
-    const top = day.unproductive.slice(0, 3).map(u => `${u.label} ${u.minutes}m`).join(', ')
-    flags.push({ code: 'unproductive', text: `${day.unproductiveMinutes} min on non-work sites or apps (${top}).` })
-  }
+  // Turned off for now (commented out, not deleted).
+  // if (day.unproductiveMinutes >= unproductiveLimitMinutes) {
+  //   const top = day.unproductive.slice(0, 3).map(u => `${u.label} ${u.minutes}m`).join(', ')
+  //   flags.push({ code: 'unproductive', text: `${day.unproductiveMinutes} min on non-work sites or apps (${top}).` })
+  // }
   // Browser extension: a browser in front but no report from the extension = removed or turned off.
   const noExt = withSignals.filter(e => e.signals.browser && e.signals.ext === false).length
-  if (noExt >= 10) flags.push({ code: 'no_extension', text: `The browser was used for ${noExt} min without the tracker extension. It may have been removed or turned off.` })
+  // Extension / browser checks: turned off for now with unproductive sites (commented out, not deleted).
+  // if (noExt >= 10) flags.push({ code: 'no_extension', text: `The browser was used for ${noExt} min without the tracker extension. It may have been removed or turned off.` })
   const other = withSignals.filter(e => e.signals.browser === 'other').length
-  if (other >= 10) flags.push({ code: 'other_browser', text: `${other} min in a browser the tracker cannot see (not Chrome or Edge).` })
+  // if (other >= 10) flags.push({ code: 'other_browser', text: `${other} min in a browser the tracker cannot see (not Chrome or Edge).` })
 
   return { flags, aiBeats: withSignals.filter(e => e.signals.ai).length, hasSignals: withSignals.length > 0 }
 }

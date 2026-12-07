@@ -252,20 +252,21 @@ r.get('/month', async (req, res) => {
     data.forEach(d => ws.addRow(d))
   }
   sheet('Summary', [['Name', 'name', 24], ['Role', 'role', 14], ['Days worked', 'daysWorked', 13], ['Working hours (total)', 'work', 20],
-    ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16], ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], ['Unproductive hours', 'unp', 18], ['Avg hours / day', 'avg', 16]],
+    ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16], ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], /* ['Unproductive hours', 'unp', 18], */ ['Avg hours / day', 'avg', 16]],
   totals.map(t => ({ ...t, work: hours(t.workMinutes), desk: hours(t.deskWorkMinutes), awayw: hours(t.awayWorkMinutes),
     idle: hours(t.idleMinutes), brk: hours(t.breakMinutes), off: hours(t.offlineMinutes), unp: hours(t.unproductiveMinutes), avg: hours(t.avgWorkMinutes) })))
   sheet('Daily', [['Name', 'name', 24], ['Date', 'date', 12], ['Start', 'login', 9], ['Start from', 'loginBy', 11], ['End', 'logout', 9], ['End from', 'logoutBy', 10], ['Phone check-in', 'phoneIn', 15], ['PC start', 'pcStart', 10], ['PC last activity', 'pcEnd', 16], ['Phone check-out', 'phoneOut', 16], ['Checked in, not at desk (min)', 'notAtDesk', 27],
     ['Working hours (total)', 'work', 20], ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16],
-    ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], ['Unproductive hours', 'unp', 18], ['Check-in place', 'inPlace', 26], ['Check-in map', 'inMap', 18], ['Check-out place', 'outPlace', 26], ['Check-out map', 'outMap', 18], ['Phone check-in place', 'phoneInPlace', 26], ['Phone check-in map', 'phoneInMap', 20], ['Checks to review', 'checks', 16]],
+    ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], /* ['Unproductive hours', 'unp', 18], */ ['Check-in place', 'inPlace', 26], ['Check-in map', 'inMap', 18], ['Check-out place', 'outPlace', 26], ['Check-out map', 'outMap', 18], ['Phone check-in place', 'phoneInPlace', 26], ['Phone check-in map', 'phoneInMap', 20], ['Checks to review', 'checks', 16]],
   rows.map(d => ({ ...d, work: hours(d.workMinutes), desk: hours(d.deskWorkMinutes), awayw: hours(d.awayWorkMinutes),
     idle: hours(d.idleMinutes), brk: hours(d.breakMinutes), off: hours(d.offlineMinutes), unp: hours(d.unproductiveMinutes) })))
   // One row per away-work reason per day (Meeting, Client call, ...), so it can be filtered and summed.
   sheet('Away work', [['Name', 'name', 24], ['Date', 'date', 12], ['Reason', 'reason', 26], ['Hours', 'h', 9]],
     away.map(a => ({ ...a, h: hours(a.minutes) })))
   // One row per unproductive site/app per day; 'During work' = minutes while counted as work (e.g. Claude running).
-  sheet('Unproductive', [['Name', 'name', 24], ['Date', 'date', 12], ['Site / app', 'label', 22], ['Minutes', 'minutes', 10],
-    ['During work (min)', 'during', 17], ['Seen as', 'how', 26]], unprod)
+  // Unproductive sheet: hidden for now (commented out, not deleted).
+  // sheet('Unproductive', [['Name', 'name', 24], ['Date', 'date', 12], ['Site / app', 'label', 22], ['Minutes', 'minutes', 10],
+  //   ['During work (min)', 'during', 17], ['Seen as', 'how', 26]], unprod)
 
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
   res.setHeader('Content-Disposition', `attachment; filename="Attendance_${month}.xlsx"`)
