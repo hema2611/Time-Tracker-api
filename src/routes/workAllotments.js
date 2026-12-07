@@ -280,19 +280,20 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   const projSeconds = new Map()
   if (todayAllotIds.length) {
     const IN = todayAllotIds.map(() => '?').join(',')
+    const todayProjectIds = [...new Set(todayItems.map(i => i.project_id))]
+    const PIN = todayProjectIds.map(() => '?').join(',')
     const [taskSecs, tixSecs] = await Promise.all([
       query(`SELECT i.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
                FROM allot_time_logs l JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
               WHERE l.allotment_id IN (${IN}) AND l.user_id = ? GROUP BY i.project_id`,
         [...todayAllotIds, uid]),
-      query(`SELECT a.id AS allotment_id, t.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
-               FROM work_allotments a
-               JOIN work_allotment_items i ON i.allotment_id = a.id
-               JOIN tickets t ON t.project_id = i.project_id
-               JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${TODAY}
-              WHERE a.id IN (${IN}) AND l.user_id = ?
+      // Ticket time belongs to the project, not any one allotment — total it per project straight from the
+      // ticket logs so it is counted once even when the project sits in more than one of today's allotments.
+      query(`SELECT t.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
+               FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id
+              WHERE l.user_id = ? AND t.project_id IN (${PIN}) AND ${LOCAL('l.started_at')} = ${TODAY}
               GROUP BY t.project_id`,
-        [...todayAllotIds, uid]),
+        [uid, ...todayProjectIds]),
     ])
     for (const r of [...taskSecs, ...tixSecs]) projSeconds.set(r.project_id, (projSeconds.get(r.project_id) || 0) + Number(r.secs))
   }
@@ -390,6 +391,20 @@ async function save(tx, allotmentId, b) {
   const eids = [...new Set(b.items.flatMap(i => i.employee_ids))]
   const emps = await tx.query(`SELECT id FROM employees WHERE id IN (${eids.map(() => '?').join(',')})`, eids)
   if (emps.length !== eids.length) throw fail(400, 'One of the employees no longer exists.')
+
+  // A project may land in only one of a person's allotments per day. Otherwise the same project's
+  // ticket time has no single allotment to belong to, so it would show on (and be summed into) both.
+  const pairs = b.items.flatMap(i => i.employee_ids.map(e => ({ pid: i.project_id, eid: e })))
+  if (pairs.length) {
+    const conds = pairs.map(() => '(i.project_id = ? AND m.employee_id = ?)').join(' OR ')
+    const dup = await tx.query(
+      `SELECT DISTINCT i.project_id FROM work_allotments a
+         JOIN work_allotment_items i ON i.allotment_id = a.id
+         JOIN work_allotment_members m ON m.item_id = i.id
+        WHERE a.id <> ? AND ${LOCAL('a.created_at')} = ${TODAY} AND (${conds})`,
+      [allotmentId, ...pairs.flatMap(p => [p.pid, p.eid])])
+    if (dup.length) throw fail(409, 'One of these people already has that project in another allotment today. Add the work to the existing allotment instead.')
+  }
 
   await tx.query('DELETE FROM work_allotment_items WHERE allotment_id = ?', [allotmentId])
   for (const it of b.items) {
@@ -723,6 +738,8 @@ async function timelines(ids, onlyUser) {
   const IN = ids.map(() => '?').join(',')
   const u = onlyUser ? ' AND user_id = ?' : ''
   const args = onlyUser ? [...ids, onlyUser] : ids
+  // Ticket query repeats the id list in a dedupe sub-select, so it needs its own args.
+  const ticketArgs = onlyUser ? [...ids, onlyUser, ...ids] : [...ids, ...ids]
   const [logs, last, eods, tickets, taskSecs, taskLast] = await Promise.all([
     query(`SELECT allotment_id, project_id, user_id, started_at, ended_at,
                   CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END AS seconds
@@ -737,7 +754,11 @@ async function timelines(ids, onlyUser) {
              JOIN work_allotment_items i ON i.allotment_id = a.id
              JOIN tickets t ON t.project_id = i.project_id
              JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${LOCAL('a.created_at')}
-            WHERE a.id IN (${IN})${onlyUser ? ' AND l.user_id = ?' : ''} ORDER BY l.started_at`, args),
+            WHERE a.id IN (${IN})${onlyUser ? ' AND l.user_id = ?' : ''}
+              AND a.id = (SELECT MIN(a2.id) FROM work_allotments a2
+                           JOIN work_allotment_items i2 ON i2.allotment_id = a2.id AND i2.project_id = t.project_id
+                          WHERE ${LOCAL('a2.created_at')} = ${LOCAL('a.created_at')} AND a2.id IN (${IN}))
+            ORDER BY l.started_at`, ticketArgs),
     // Per-task (per-work) seconds and latest state, so each work point shows its own hours.
     query(`SELECT allotment_id, project_id, user_id, work_id,
                   SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END) AS secs
