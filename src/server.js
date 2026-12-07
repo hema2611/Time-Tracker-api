@@ -94,6 +94,8 @@ if (!process.env.VERCEL) {
     console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`)
     import('./speech.js').then(m => m.warmUp())
     closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
+  // Also run every hour so timers left overnight are closed without a server restart.
+  setInterval(() => closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)), 60 * 60 * 1000)
   })
   // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
   import('./agentSockets.js').then(m => m.attach(server))

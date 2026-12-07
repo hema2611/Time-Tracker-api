@@ -10,6 +10,7 @@ import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { allotState, closeOpen, stopAllTimers } from '../allotTimer.js'
+import { closeStaleTimers } from '../closeStaleTimers.js'
 import { aiGenerate } from '../aiHelper.js'
 
 const off = config.attendance.tzOffsetMinutes
@@ -199,6 +200,7 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
 // ---- My Tasks: consolidated view for non-admins ----
 // Returns today's tasks + uncompleted tasks from past 7 days + open tickets assigned to this user.
 r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
+  await closeStaleTimers()
   const uid = req.user.id
   const [me] = await query('SELECT e.id FROM employees e WHERE e.user_id = ? LIMIT 1', [uid])
   if (!me) return res.json({ projects: [], overdue: [], tickets: [] })
@@ -243,7 +245,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   let taskTimers = new Map(), taskSeconds = new Map()
   if (allTaskAllotIds.length) {
     const IN = allTaskAllotIds.map(() => '?').join(',')
-    const [lastEvs, secRows] = await Promise.all([
+    const [lastEvs, secRows, openLogs] = await Promise.all([
       query(`SELECT ev.allotment_id, ev.project_id, ev.work_id, ev.action, ev.auto
                FROM allot_time_events ev
               WHERE ev.allotment_id IN (${IN}) AND ev.user_id = ? AND ev.work_id IS NOT NULL
@@ -253,10 +255,17 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
                FROM allot_time_logs WHERE allotment_id IN (${IN}) AND user_id = ? AND work_id IS NOT NULL
               GROUP BY allotment_id, project_id, work_id`,
         [...allTaskAllotIds, uid]),
+      query(`SELECT DISTINCT allotment_id, project_id, work_id FROM allot_time_logs
+              WHERE allotment_id IN (${IN}) AND user_id = ? AND work_id IS NOT NULL AND ended_at IS NULL`,
+        [...allTaskAllotIds, uid]),
     ])
+    const openLogKeys = new Set(openLogs.map(l => `${l.allotment_id}:${l.project_id}:${l.work_id}`))
     for (const ev of lastEvs) {
-      const state = ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
-      taskTimers.set(`${ev.allotment_id}:${ev.project_id}:${ev.work_id}`, { state, auto_paused: state === 'paused' && !!ev.auto })
+      const key = `${ev.allotment_id}:${ev.project_id}:${ev.work_id}`
+      // If the last event says "running" but no open log exists, the timer was closed (e.g. by stale-timer cleanup) — treat as idle.
+      const rawState = ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
+      const state = rawState === 'running' && !openLogKeys.has(key) ? 'idle' : rawState
+      taskTimers.set(key, { state, auto_paused: state === 'paused' && !!ev.auto })
     }
     for (const r of secRows) taskSeconds.set(`${r.allotment_id}:${r.project_id}:${r.work_id}`, Number(r.secs))
   }

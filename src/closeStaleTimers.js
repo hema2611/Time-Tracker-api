@@ -28,7 +28,7 @@ export async function closeStaleTimers() {
 
   // ── Allotment timers ─────────────────────────────────────────────────────
   const staleAllot = await query(
-    `SELECT id, allotment_id, project_id, user_id, started_at,
+    `SELECT id, allotment_id, project_id, user_id, work_id, started_at,
             DATE_ADD(DATE(started_at), INTERVAL 1 DAY) AS end_at
        FROM allot_time_logs
       WHERE ended_at IS NULL AND DATE(started_at) < DATE(NOW())`,
@@ -41,9 +41,9 @@ export async function closeStaleTimers() {
       [row.end_at, row.end_at, row.id],
     )
     await query(
-      `INSERT INTO allot_time_events (allotment_id, project_id, user_id, action, auto, note, at)
-       VALUES (?, ?, ?, 'stop', 1, 'Stopped automatically: timer left running past midnight', ?)`,
-      [row.allotment_id, row.project_id, row.user_id, row.end_at],
+      `INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, auto, note, at)
+       VALUES (?, ?, ?, ?, 'stop', 1, 'Stopped automatically: timer left running past midnight', ?)`,
+      [row.allotment_id, row.project_id, row.user_id, row.work_id ?? null, row.end_at],
     )
   }
 
