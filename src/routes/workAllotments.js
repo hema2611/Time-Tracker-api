@@ -246,7 +246,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   if (allTaskAllotIds.length) {
     const IN = allTaskAllotIds.map(() => '?').join(',')
     const [lastEvs, secRows, openLogs] = await Promise.all([
-      query(`SELECT ev.allotment_id, ev.project_id, ev.work_id, ev.action, ev.auto
+      query(`SELECT ev.allotment_id, ev.project_id, ev.work_id, ev.action, ev.auto, ${LOCAL('ev.at')} < ${TODAY} AS old
                FROM allot_time_events ev
               WHERE ev.allotment_id IN (${IN}) AND ev.user_id = ? AND ev.work_id IS NOT NULL
                 AND ev.id = (SELECT MAX(id) FROM allot_time_events WHERE allotment_id = ev.allotment_id AND project_id = ev.project_id AND work_id = ev.work_id AND user_id = ev.user_id)`,
@@ -264,7 +264,8 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
       const key = `${ev.allotment_id}:${ev.project_id}:${ev.work_id}`
       // If the last event says "running" but no open log exists, the timer was closed (e.g. by stale-timer cleanup) — treat as idle.
       const rawState = ev.action === 'stop' ? 'idle' : ev.action === 'pause' ? 'paused' : 'running'
-      const state = rawState === 'running' && !openLogKeys.has(key) ? 'idle' : rawState
+      // A pause left from an earlier day counts as not started: the task is simply started again.
+      const state = openLogKeys.has(key) ? 'running' : rawState === 'paused' && !Number(ev.old) ? 'paused' : 'idle'
       taskTimers.set(key, { state, auto_paused: state === 'paused' && !!ev.auto })
     }
     for (const r of secRows) taskSeconds.set(`${r.allotment_id}:${r.project_id}:${r.work_id}`, Number(r.secs))
@@ -276,23 +277,16 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     [uid, ...todayAllotIds]) : []
   const eodSet = new Set(eodRows.map(e => `${e.allotment_id}:${e.project_id}`))
 
-  // Project total seconds (task timers + ticket timers on allotted projects, today)
+  // Project total seconds: everything this person worked on the project today (tasks from today's or
+  // carried-over allotments, plus the project's tickets), so the header counts carried-over work too.
   const projSeconds = new Map()
-  if (todayAllotIds.length) {
-    const IN = todayAllotIds.map(() => '?').join(',')
+  {
     const [taskSecs, tixSecs] = await Promise.all([
-      query(`SELECT i.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
-               FROM allot_time_logs l JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
-              WHERE l.allotment_id IN (${IN}) AND l.user_id = ? GROUP BY i.project_id`,
-        [...todayAllotIds, uid]),
-      query(`SELECT a.id AS allotment_id, t.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
-               FROM work_allotments a
-               JOIN work_allotment_items i ON i.allotment_id = a.id
-               JOIN tickets t ON t.project_id = i.project_id
-               JOIN ticket_time_logs l ON l.ticket_id = t.id AND ${LOCAL('l.started_at')} = ${TODAY}
-              WHERE a.id IN (${IN}) AND l.user_id = ?
-              GROUP BY t.project_id`,
-        [...todayAllotIds, uid]),
+      query(`SELECT l.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
+               FROM allot_time_logs l WHERE l.user_id = ? AND ${LOCAL('l.started_at')} = ${TODAY} GROUP BY l.project_id`, [uid]),
+      query(`SELECT t.project_id, SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END) AS secs
+               FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id
+              WHERE l.user_id = ? AND ${LOCAL('l.started_at')} = ${TODAY} GROUP BY t.project_id`, [uid]),
     ])
     for (const r of [...taskSecs, ...tixSecs]) projSeconds.set(r.project_id, (projSeconds.get(r.project_id) || 0) + Number(r.secs))
   }
@@ -358,7 +352,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     overdue.push({
       project_id: it.project_id, project_name: it.project_name, client_name: it.client_name,
       allotment_id: it.allotment_id, item_id: it.item_id,
-      allotment_date: it.allotment_date, in_today: inToday,
+      allotment_date: it.allotment_date, in_today: inToday, project_seconds: projSeconds.get(it.project_id) || 0,
       works: incompleteWorks.map(w => ({
         ...w,
         completed: false,
