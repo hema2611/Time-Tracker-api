@@ -91,6 +91,21 @@ r.post('/pair', pairLimit, async (req, res) => {
   // same machine, so the device list does not pile up a row for every sign-in.
   await query('UPDATE agent_devices SET revoked_at = UTC_TIMESTAMP() WHERE user_id = ? AND name = ? AND platform = ? AND id <> ? AND revoked_at IS NULL',
     [user.id, b.deviceName, b.platform, insertId])
+  // Handover: this computer was someone else's. End their sign-in here so their hours do not keep running
+  // under the new person. Revoke that person's token(s) for THIS machine; if they have no other computer
+  // still signed in, stop their running timers too (a timer is per person, not per device, so only stop it
+  // when they are not working anywhere else). The outgoing agent, if still open elsewhere, signs out on 401.
+  const others = await query(
+    'SELECT DISTINCT user_id FROM agent_devices WHERE name = ? AND platform = ? AND user_id <> ? AND revoked_at IS NULL',
+    [b.deviceName, b.platform, user.id])
+  if (others.length) {
+    await query('UPDATE agent_devices SET revoked_at = UTC_TIMESTAMP() WHERE name = ? AND platform = ? AND user_id <> ? AND revoked_at IS NULL',
+      [b.deviceName, b.platform, user.id])
+    for (const o of others) {
+      const [stillOn] = await query('SELECT 1 FROM agent_devices WHERE user_id = ? AND revoked_at IS NULL LIMIT 1', [o.user_id])
+      if (!stillOn) { try { await stopAllTimers(db, o.user_id, 'Stopped automatically: another person signed in on this computer') } catch { /* best effort */ } }
+    }
+  }
   req.user = user
   await audit(db, req, 'agent_paired', 'agent_device', insertId, { device: b.deviceName, platform: b.platform })
   res.json({ token, device: { id: insertId, name: b.deviceName }, user: { id: user.id, name: user.name, email: user.email } })
