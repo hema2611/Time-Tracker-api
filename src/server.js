@@ -11,6 +11,7 @@ import webauthnRoutes from './routes/webauthn.js'
 import agentRoutes from './routes/agent.js'
 import attendanceRoutes from './routes/attendance.js'
 import pushRoutes from './routes/push.js'
+import badgeRoutes from './routes/badges.js'
 import siteRuleRoutes from './routes/siteRules.js'
 import officeNetworkRoutes from './routes/officeNetworks.js'
 import roleRoutes from './routes/roles.js'
@@ -67,6 +68,7 @@ app.use('/api/work-allotments', requireAuth, workAllotmentRoutes)
 app.use('/api/tickets', requireAuth, ticketRoutes)
 app.use('/api/attendance', requireAuth, attendanceRoutes)
 app.use('/api/push', requireAuth, pushRoutes)
+app.use('/api/badges', requireAuth, badgeRoutes)
 app.use('/api/site-rules', requireAuth, siteRuleRoutes)
 app.use('/api/office-networks', requireAuth, officeNetworkRoutes)
 
