@@ -15,7 +15,9 @@ const r = Router()
 const db = { query }
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 
-const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed']
+const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed', 'agent_update_available', 'agent_update_ready']
+// Accepted (so they never block the agent's queue) but not saved.
+const NOT_STORED = new Set(['agent_update_available', 'agent_update_ready'])
 
 // "today" in the office's timezone (stored times are UTC), to match the work-allotment routes.
 const off = config.attendance.tzOffsetMinutes
@@ -236,7 +238,7 @@ r.post('/events', requireDevice, async (req, res) => {
     version: z.string().max(20).optional(),
     events: z.array(z.object({
       id: z.string().uuid(),
-      type: z.enum(EVENT_TYPES),
+      type: z.string().max(40), // unknown types (a newer agent) are accepted and skipped, never block the batch
       at: z.string().datetime({ offset: true }),
       detail: z.record(z.string(), z.unknown()).optional(),
     })).min(1).max(500),
@@ -244,7 +246,8 @@ r.post('/events', requireDevice, async (req, res) => {
 
   // Clocks can be off a little; anything far in the future is refused, not trusted.
   const latest = Date.now() + 5 * 60 * 1000
-  const rows = events.filter(e => new Date(e.at).getTime() <= latest)
+  // Update notices are only for the agent itself (not stored: the database column doesn't list them).
+  const rows = events.filter(e => new Date(e.at).getTime() <= latest && EVENT_TYPES.includes(e.type) && !NOT_STORED.has(e.type))
   // One multi-row insert: the database is remote, and one round trip per event made a big
   // backlog take longer than the agent waits, so it kept resending the same batch.
   if (rows.length) {
