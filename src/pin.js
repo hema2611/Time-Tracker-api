@@ -28,7 +28,7 @@ const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 const LOGO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'mail-logo.png')
 const COMPANY = process.env.COMPANY_NAME || 'ImagiNET Ventures'
 const APP = 'ImagiNET Tracker'
-const webUrl = () => (process.env.WEB_URL || 'http://localhost:5180').replace(/\/$/, '')
+const webUrl = () => (process.env.WEB_URL || 'https://time-tracker-web-staging.vercel.app').replace(/\/$/, '')
 
 // Branded, table-based HTML (what Gmail / Outlook render reliably), with a plain-text twin.
 function pinEmail({ name, email, pin, why }) {

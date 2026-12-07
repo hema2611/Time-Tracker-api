@@ -8,7 +8,7 @@ const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 const LOGO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'mail-logo.png')
 const COMPANY = process.env.COMPANY_NAME || 'ImagiNET Ventures'
 const APP = 'ImagiNET Tracker'
-const webUrl = () => (process.env.WEB_URL || 'http://localhost:5180').replace(/\/$/, '')
+const webUrl = () => (process.env.WEB_URL || 'https://time-tracker-web-staging.vercel.app').replace(/\/$/, '')
 // For testing, every new-work approval mail is copied here.
 const TEST_CC = 'shakina@imaginetventures.com'
 

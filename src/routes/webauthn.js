@@ -23,6 +23,7 @@ const CHALLENGE_MINUTES = 5
 // (a bare IP such as 192.168.x.x does not work). Add the live address to WEBAUTHN_ORIGINS when hosting.
 const allowedOrigins = () => [...new Set([
   'http://localhost:5180', 'http://localhost:5181',
+  'https://time-tracker-web-staging.vercel.app',
   process.env.WEB_URL,
   ...(process.env.WEBAUTHN_ORIGINS || '').split(','),
 ].map(s => (s || '').trim().replace(/\/$/, '')).filter(Boolean))]

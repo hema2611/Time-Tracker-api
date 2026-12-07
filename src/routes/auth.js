@@ -64,7 +64,7 @@ r.post('/change-password', requireAuth, async (req, res) => {
 // ---- Forgot password: a one-time link by email (30 minutes, single use) ----
 const RESET_MINUTES = 30
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
-const webUrl = () => (process.env.WEB_URL || 'http://localhost:5181').replace(/\/$/, '')
+const webUrl = () => (process.env.WEB_URL || 'https://time-tracker-web-staging.vercel.app').replace(/\/$/, '')
 // Per address: 5 requests an hour. Per email: at most one new link every 2 minutes (checked below).
 const forgotLimit = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: true, legacyHeaders: false,
   message: { error: 'Too many requests. Try again in an hour.' } })
