@@ -9,6 +9,7 @@ import { query, transaction, audit } from '../db.js'
 import { dayFor, today, projectSplit } from '../attendance.js'
 import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../allotTimer.js'
 import config from '../config.js'
+import { toDbTime } from '../officeTime.js'
 import { publicConfig, deviceChannel, authorize } from '../realtime.js'
 
 const r = Router()
@@ -280,8 +281,10 @@ r.post('/events', requireDevice, async (req, res) => {
   if (types.has('agent_start') || types.has('agent_installed')) await query('UPDATE agent_devices SET uninstalled_at = NULL WHERE id = ?', [req.device.id])
   else if (types.has('agent_uninstall')) await query('UPDATE agent_devices SET uninstalled_at = UTC_TIMESTAMP() WHERE id = ? AND uninstalled_at IS NULL', [req.device.id])
   // Auto check-out: the PC shut down or the agent was removed → stop any still-running project/ticket timers.
-  if (types.has('shutdown') || types.has('agent_uninstall')) {
-    try { await stopAllTimers({ query }, req.device.user_id, types.has('agent_uninstall') ? 'Stopped automatically: agent uninstalled' : 'Stopped automatically: computer shut down') } catch { /* best effort; don't fail the event batch */ }
+  if (types.has('shutdown') || types.has('agent_uninstall') || types.has('agent_quit')) {
+    const off = events.filter(e => ['shutdown', 'agent_uninstall', 'agent_quit'].includes(e.type)).sort((a, b) => new Date(a.at) - new Date(b.at))[0]
+    const why = off.type === 'agent_uninstall' ? 'agent uninstalled' : off.type === 'agent_quit' ? 'agent closed' : 'computer shut down'
+    try { await stopAllTimers({ query }, req.device.user_id, `Stopped automatically: ${why}`, toDbTime(off.at)) } catch { /* best effort; don't fail the event batch */ }
   } else {
     // Keep task/ticket time tallying with working hours: pause the running timer when the person goes idle /
     // locks / sleeps, and resume it when they are back. Only the net latest transition in the batch matters.
