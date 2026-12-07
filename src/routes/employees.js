@@ -31,9 +31,6 @@ r.get('/directory', async (req, res) => {
   res.json({ employees: rows })
 })
 
-// Everything below is the Employee master itself: admin only.
-r.use(requireAuth, requireRole('admin'))
-
 if (!process.env.BLOB_READ_WRITE_TOKEN && !process.env.VERCEL) fs.mkdirSync(config.uploadDir, { recursive: true })
 
 const upload = multer({
@@ -65,13 +62,13 @@ const empSchema = z.object({
   assets: z.preprocess(v => (Array.isArray(v) ? v : []), z.array(z.enum(['charger', 'mouse', 'keyboard', 'laptop_bag'])))
     .transform(a => (a.length ? JSON.stringify([...new Set(a)]) : null)),
   aadhar_no: z.string().regex(/^\d{12}$/, 'Enter a 12-digit Aadhaar number.'),
-  photo: z.string().min(1, 'A photo is required.').max(255),
+  photo: text(255), // optional
   // Professional information
   role_id: z.preprocess(v => (v === '' || v == null ? null : Number(v)), z.number({ message: 'Select a role.' }).int().positive()),
   join_date: reqDate,
   last_date: dateStr, // optional
   status: z.enum(['active', 'inactive', 'notice_period', 'resigned', 'terminated']).default('active'),
-  is_admin: z.preprocess(v => (v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0), z.literal(0).or(z.literal(1))).default(0),
+  // is_admin is not edited here: it is changed directly in the database.
   // Login: both or neither. Email signs in; access role decides what they can open and whether attendance is tracked.
   email: z.preprocess(v => (v === '' || v == null ? null : String(v).trim().toLowerCase()), z.string().email('Enter a valid email.').max(190).nullable()),
   access_role: z.preprocess(d, z.enum(['admin', 'tl', 'developer', 'designer', 'tester'], { message: 'Select an access role.' }).nullable()),
@@ -82,8 +79,50 @@ const empSchema = z.object({
   branch_name: text(120),
 })
 
+// ---- My profile: any signed-in user sees and edits their whole employee record ----
+// (Only is_admin and the login link stay out of reach; is_admin is changed in the database.)
+const PROFILE_COLS = ['emp_no', 'name', 'email', 'photo', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact_name', 'emergency_contact', 'address', 'aadhar_no',
+  'role_id', 'status', 'join_date', 'last_date', 'laptop_type', 'laptop_code', 'assets', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+r.get('/me', async (req, res) => {
+  const [row] = await query(
+    `SELECT e.id, e.emp_no, e.name, e.email, e.photo, DATE_FORMAT(e.date_of_birth, '%Y-%m-%d') AS date_of_birth, e.blood_group, e.phone,
+            e.emergency_contact_name, e.emergency_contact, e.address, e.aadhar_no, e.bank_name, e.account_no, e.ifsc, e.branch_name,
+            DATE_FORMAT(e.join_date, '%Y-%m-%d') AS join_date, DATE_FORMAT(e.last_date, '%Y-%m-%d') AS last_date, e.status, e.role_id,
+            e.laptop_type, e.laptop_code, e.assets, r.name AS role_name
+       FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ?`, [req.user.id])
+  res.json({ profile: row || null })
+})
+// Same rules as the admin's form (empSchema), every field.
+const profileSchema = empSchema.pick(Object.fromEntries(PROFILE_COLS.map(c => [c, true]))).extend({
+  email: z.string({ message: 'Email is required.' }).trim().toLowerCase().min(1, 'Email is required.').max(190).email('Enter a valid email address.'),
+})
+r.put('/me', async (req, res) => {
+  const body = profileSchema.parse(req.body)
+  const [emp] = await query('SELECT id, user_id FROM employees WHERE user_id = ?', [req.user.id])
+  if (!emp) return res.status(404).json({ error: 'No employee record is linked to your login.' })
+  const [dupNo] = await query('SELECT id FROM employees WHERE emp_no = ? AND id <> ?', [body.emp_no, emp.id])
+  if (dupNo) return res.status(409).json({ error: 'Another employee already has this employee number.' })
+  const [dupMail] = await query('SELECT id FROM users WHERE email = ? AND id <> ?', [body.email, req.user.id])
+  if (dupMail) return res.status(409).json({ error: 'This email is already used by another login.' })
+  await transaction(async db => {
+    await db.query(`UPDATE employees SET ${PROFILE_COLS.map(c => `${c} = ?`).join(', ')} WHERE id = ?`, [...PROFILE_COLS.map(c => body[c]), emp.id])
+    // The login carries the same name and email (they sign in with the PIN; email is where it is mailed).
+    await db.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [body.name, body.email, req.user.id])
+    await audit(db, req, 'profile_updated', 'employee', emp.id, {})
+  })
+  res.json({ ok: true })
+})
+r.post('/me/photo', upload.single('file'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file received.' })
+  const stored = await saveUpload({ dir: config.uploadDir, folder: 'employees', prefix: 'emp', ext: path.extname(req.file.originalname).toLowerCase(), buffer: req.file.buffer, mimetype: req.file.mimetype })
+  res.status(201).json({ photo: stored })
+})
+
+// Everything below is the Employee master itself: admin only.
+r.use(requireAuth, requireRole('admin'))
+
 // access_role is written here; user_id is set by syncLogin (the employee's login) below.
-const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'is_admin', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'bank_name', 'account_no', 'ifsc', 'branch_name']
 
 // Photo upload -> returns the stored filename, which the form then saves on the employee.
 r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), async (req, res) => {
