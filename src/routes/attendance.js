@@ -24,6 +24,37 @@ const dateParam = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a valid date.').
 
 r.use((req, res, next) => req.user.role === 'client' ? res.status(403).json({ error: 'You do not have access to this.' }) : next())
 
+// ---- Desktop agent: is the person's installed version behind the latest release? ----
+// The latest published version comes from the public GitHub Releases feed (same source as the Download page),
+// cached for 30 min so a page load never waits on GitHub and we don't hammer their API.
+const RELEASES_API = 'https://api.github.com/repos/hema2611/time-tracker-releases/releases/latest'
+let releaseCache = { at: 0, version: null }
+async function latestAgentVersion() {
+  if (Date.now() - releaseCache.at < 30 * 60 * 1000) return releaseCache.version
+  try {
+    const resp = await fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'time-tracker' } })
+    if (resp.ok) { const d = await resp.json(); releaseCache = { at: Date.now(), version: String(d.tag_name || '').replace(/^v/, '') || null } }
+  } catch { /* GitHub unreachable: keep whatever we had (possibly null) */ }
+  return releaseCache.version
+}
+// Compare dotted numeric versions: <0 if a is older than b.
+const cmpVer = (a, b) => {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const x = pa[i] || 0, y = pb[i] || 0; if (x !== y) return x < y ? -1 : 1 }
+  return 0
+}
+// The newest agent version the signed-in person has installed (across their computers) vs the latest release.
+// `outdated` drives the portal's "update available" banner. No device → installed null → no banner.
+r.get('/agent-update', async (req, res) => {
+  const rows = await query(
+    `SELECT agent_version AS v, platform, last_seen_at FROM agent_devices
+      WHERE user_id = ? AND revoked_at IS NULL AND uninstalled_at IS NULL AND agent_version IS NOT NULL`, [req.user.id])
+  let installed = null, platform = null, lastSeen = null
+  for (const row of rows) if (!installed || cmpVer(row.v, installed) > 0) { installed = row.v; platform = row.platform; lastSeen = row.last_seen_at }
+  const latest = await latestAgentVersion()
+  res.json({ installed, platform, lastSeen: lastSeen || null, latest, outdated: !!(installed && latest && cmpVer(installed, latest) < 0) })
+})
+
 // ---- Manual check-in / check-out from the web (usually a phone) ----
 // Today's state for me: when I checked in / out, if at all.
 r.get('/checkin', async (req, res) => {
