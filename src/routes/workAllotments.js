@@ -676,6 +676,15 @@ r.post('/items/:iid/tasks/:wid/complete', requirePerm('work_allotment', 'view'),
   if (!itemRow) throw fail(404, 'Item not found.')
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
   if (!me) throw fail(400, 'Employee record not found.')
+  // Stop this task's timer if it is running (same as the today-route complete)
+  const open = await query(
+    `SELECT DISTINCT l.allotment_id, l.project_id FROM allot_time_logs l JOIN work_allotment_items i
+        ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+      WHERE i.id = ? AND l.user_id = ? AND l.work_id = ? AND l.ended_at IS NULL`, [iid, uid, wid])
+  for (const o of open) {
+    await closeOpen({ query }, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [o.allotment_id, o.project_id, uid, wid])
+    await query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'stop', 'Stopped: task completed')", [o.allotment_id, o.project_id, uid, wid])
+  }
   try {
     await query('INSERT INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [iid, wid, me.id])
   } catch (e) {
