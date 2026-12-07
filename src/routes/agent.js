@@ -9,6 +9,7 @@ import { query, transaction, audit } from '../db.js'
 import { dayFor, today, projectSplit } from '../attendance.js'
 import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../allotTimer.js'
 import config from '../config.js'
+import { publicConfig, deviceChannel, authorize } from '../realtime.js'
 
 const r = Router()
 const db = { query }
@@ -116,6 +117,14 @@ async function requireDevice(req, res, next) {
   req.device = d
   next()
 }
+
+// Instant sign-out through Pusher: the agent asks for the public key, then for permission to listen on its own channel.
+r.get('/realtime', requireDevice, (req, res) => res.json({ pusher: publicConfig(), channel: deviceChannel(req.device.id) }))
+r.post('/pusher-auth', requireDevice, (req, res) => {
+  const { socket_id: socketId, channel_name: channel } = req.body || {}
+  const auth = typeof socketId === 'string' && typeof channel === 'string' ? authorize(socketId, channel, req.device.id) : null
+  return auth ? res.json(auth) : res.status(403).json({ error: 'Not allowed.' })
+})
 
 // The office Wi-Fi names, so the agent only reads GPS when the person is NOT on a known ImagiNET network
 // (on office Wi-Fi the place is already known; off it, track location).

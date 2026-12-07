@@ -7,6 +7,7 @@ import ExcelJS from 'exceljs'
 import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit } from '../attendance.js'
 import { stopAllTimers } from '../allotTimer.js'
 import { kick } from '../agentSockets.js'
+import { tellDevices } from '../realtime.js'
 import config from '../config.js'
 
 const r = Router()
@@ -154,6 +155,7 @@ r.post('/devices/logout', adminOnly, async (req, res) => {
   }
 
   await query(`UPDATE agent_devices SET revoked_at = UTC_TIMESTAMP() WHERE id IN (${devs.map(() => '?').join(', ')})`, devs.map(d => d.id))
+  await tellDevices(devs.map(d => d.id), 'signed_out', { reason: 'logged_out' }) // instant on the live site (Pusher)
   kick(devs.map(d => d.id)) // tell those agents to sign out now, over the live socket (poll/401 is the fallback)
   let stopped = 0
   try { stopped = await stopAllTimers({ query }, owner, 'Stopped automatically: logged out of the agent by admin') } catch { /* best effort */ }
