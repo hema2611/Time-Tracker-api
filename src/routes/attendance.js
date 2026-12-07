@@ -55,6 +55,22 @@ r.get('/agent-update', async (req, res) => {
   res.json({ installed, platform, lastSeen: lastSeen || null, latest, outdated: !!(installed && latest && cmpVer(installed, latest) < 0) })
 })
 
+// The person's paired computers, for the "Your computers" list on the Download page. Each row carries
+// enough to show its name, OS, installed version and whether it is behind the latest release.
+r.get('/agent-devices', async (req, res) => {
+  const rows = await query(
+    `SELECT name, platform, agent_version AS version, last_seen_at AS lastSeen FROM agent_devices
+      WHERE user_id = ? AND revoked_at IS NULL AND uninstalled_at IS NULL
+      ORDER BY last_seen_at IS NULL, last_seen_at DESC, id DESC`, [req.user.id])
+  const latest = await latestAgentVersion()
+  const toIso = d => d ? new Date(String(d).replace(' ', 'T') + 'Z').toISOString() : null
+  const devices = rows.map(d => ({
+    name: d.name, platform: d.platform, version: d.version || null, lastSeen: toIso(d.lastSeen),
+    outdated: !!(d.version && latest && cmpVer(d.version, latest) < 0),
+  }))
+  res.json({ latest, devices })
+})
+
 // ---- Manual check-in / check-out from the web (usually a phone) ----
 // Today's state for me: when I checked in / out, if at all.
 r.get('/checkin', async (req, res) => {
