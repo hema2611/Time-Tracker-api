@@ -8,7 +8,7 @@ import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
 import { isPin, setPin, mailPin } from '../pin.js'
-import { COOKIE, cookieOptions, signSession, newSessionToken, publicUser, requireAuth } from '../middleware/auth.js'
+import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth } from '../middleware/auth.js'
 
 const r = Router()
 const db = { query }
@@ -31,8 +31,7 @@ r.post('/login', async (req, res) => {
   }
   // A fresh session id for this sign-in replaces any previous one, so the user's other
   // device (if any) is signed out at once: only one live device per user at a time.
-  const sid = newSessionToken()
-  await query('UPDATE users SET last_login_at = NOW(), session_token = ? WHERE id = ?', [sid, user.id])
+  const sid = await startSession(user.id, req, 'last_login_at = NOW(), ')
   req.user = user
   await audit(db, req, 'login', 'user', user.id)
   res.cookie(COOKIE, signSession(user, sid), cookieOptions).json({ user: publicUser(user) })
@@ -42,7 +41,7 @@ r.post('/logout', async (req, res) => {
   // Drop the stored session id too, so this device's token cannot be reused after sign-out.
   try {
     const { uid, sid } = jwt.verify(req.cookies?.[COOKIE] || '', config.jwtSecret)
-    await query('UPDATE users SET session_token = NULL WHERE id = ? AND session_token = ?', [uid, sid])
+    await endSession(uid, sid)
   } catch { /* no / invalid cookie: nothing to clear */ }
   res.clearCookie(COOKIE, { ...cookieOptions, maxAge: undefined }).json({ ok: true })
 })
@@ -54,8 +53,8 @@ r.post('/change-password', requireAuth, async (req, res) => {
   if (!await bcrypt.compare(current, req.user.password_hash)) return res.status(400).json({ error: 'Current password is wrong.' })
   if (current === next) return res.status(400).json({ error: 'Choose a different password.' })
   // Other devices are signed out; this one gets a fresh session so the person stays signed in here.
-  const sid = newSessionToken()
-  await query('UPDATE users SET password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP(), session_token = ? WHERE id = ?', [await bcrypt.hash(next, 12), sid, req.user.id])
+  // (password_changed_at signs out the other computer / phone; this device starts a fresh session)
+  const sid = await startSession(req.user.id, req, 'password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP(), ', [await bcrypt.hash(next, 12)])
   await audit(db, req, 'password_changed', 'user', req.user.id)
   await new Promise(r => setTimeout(r, 1000)) // the new session must be signed in a later second than password_changed_at
   res.cookie(COOKIE, signSession(req.user, sid), cookieOptions).json({ ok: true })

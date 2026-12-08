@@ -9,6 +9,22 @@ export const COOKIE = 'pt_session'
 // carried in the cookie; signing in again elsewhere replaces it, so the older device
 // no longer matches and is signed out. One live device per user at a time.
 export const newSessionToken = () => crypto.randomBytes(16).toString('hex')
+
+// One live computer session and one live phone session per user. The cookie's sid is "p:<token>" for a
+// phone (stored in users.phone_session_token) and the plain token for a computer (users.session_token).
+export const isPhone = req => /Android|iPhone|iPad|iPod|Mobile/i.test(req.get('user-agent') || '')
+const slot = sid => String(sid || '').startsWith('p:') ? ['phone_session_token', sid.slice(2)] : ['session_token', sid]
+// New sign-in on this kind of device: replaces only the same kind's session. Returns the sid for the cookie.
+export async function startSession(userId, req, extraSet = '', extraArgs = []) {
+  const token = newSessionToken(), phone = isPhone(req)
+  await query(`UPDATE users SET ${extraSet}${phone ? 'phone_session_token' : 'session_token'} = ? WHERE id = ?`, [...extraArgs, token, userId])
+  return phone ? `p:${token}` : token
+}
+export async function endSession(userId, sid) {
+  const [col, token] = slot(sid)
+  await query(`UPDATE users SET ${col} = NULL WHERE id = ? AND ${col} = ?`, [userId, token])
+}
+const sessionLive = (user, sid) => { const [col, token] = slot(sid); return !!token && token === user[col] }
 export const cookieOptions = {
   httpOnly: true,
   sameSite: 'lax',
@@ -35,9 +51,8 @@ export async function requireAuth(req, res, next) {
     if (!user || user.status !== 'active') throw new Error('inactive')
     // A password reset or change signs out every session started before it (times are UTC).
     if (user.password_changed_at && iat * 1000 < Date.parse(user.password_changed_at.replace(' ', 'T') + 'Z')) throw new Error('old session')
-    // One live device per user: only the most recent sign-in's session id is valid. Signing in
-    // on another device replaced users.session_token, so this (older) device no longer matches.
-    if (sid !== user.session_token) { res.status(401).json({ error: 'Signed out: your account was used to sign in on another device.', code: 'session_superseded' }); return }
+    // One live computer + one live phone per user: only the latest sign-in of each kind is valid.
+    if (!sessionLive(user, sid)) { res.status(401).json({ error: 'Signed out: your account was signed in on another ' + (String(sid).startsWith('p:') ? 'phone' : 'computer') + '.', code: 'session_superseded' }); return }
     req.user = user
     next()
   } catch {
