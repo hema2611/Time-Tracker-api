@@ -43,8 +43,13 @@ export const publicUser = u => ({
 
 // The user is re-read on every request, so deactivating someone takes effect immediately.
 export async function requireAuth(req, res, next) {
+  let uid, sid, iat
   try {
-    const { uid, sid, iat } = jwt.verify(req.cookies?.[COOKIE] || '', config.jwtSecret)
+    ({ uid, sid, iat } = jwt.verify(req.cookies?.[COOKIE] || '', config.jwtSecret))
+  } catch {
+    res.status(401).json({ error: 'Please sign in.' }); return
+  }
+  try {
     const [user] = await query(
       `SELECT u.*, (SELECT COALESCE(r.is_qa, 0) FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = u.id LIMIT 1) AS is_qa
          FROM users u WHERE u.id = ?`, [uid])
@@ -53,10 +58,16 @@ export async function requireAuth(req, res, next) {
     if (user.password_changed_at && iat * 1000 < Date.parse(user.password_changed_at.replace(' ', 'T') + 'Z')) throw new Error('old session')
     // One live computer + one live phone per user: only the latest sign-in of each kind is valid.
     if (!sessionLive(user, sid)) { res.status(401).json({ error: 'Signed out: your account was signed in on another ' + (String(sid).startsWith('p:') ? 'phone' : 'computer') + '.', code: 'session_superseded' }); return }
+    // Sliding session: while the portal is in use, re-issue the cookie at most every 10 min so only
+    // SESSION_HOURS of NO use signs a person out (not SESSION_HOURS after sign-in).
+    if (Date.now() / 1000 - iat > 600) res.cookie(COOKIE, signSession(user, sid), cookieOptions)
     req.user = user
     next()
-  } catch {
-    res.status(401).json({ error: 'Please sign in.' })
+  } catch (e) {
+    if (e.message === 'inactive' || e.message === 'old session') { res.status(401).json({ error: 'Please sign in.' }); return }
+    // A database blip is not a sign-out: answer 503 so the portal keeps the person signed in and retries.
+    console.error('requireAuth:', e.message)
+    res.status(503).json({ error: 'The server is busy. Try again in a moment.' })
   }
 }
 
