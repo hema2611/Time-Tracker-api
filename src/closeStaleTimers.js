@@ -20,9 +20,14 @@ const nextMidnight = ms => {
   return Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + 1) - tz() * 60000
 }
 
-// Last agent activity of a user in [from, to), or null.
+// Last sign of a user in [from, to) — agent activity or a phone check-in / check-out — or null.
 async function lastActivity(uid, from, to) {
-  const [r] = await query('SELECT MAX(occurred_at) AS at FROM activity_events WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ?', [uid, sqlTime(from), sqlTime(to)])
+  const [r] = await query(
+    `SELECT MAX(t) AS at FROM (
+       SELECT MAX(occurred_at) AS t FROM activity_events WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ?
+       UNION ALL
+       SELECT MAX(occurred_at) FROM manual_checkins WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ?) x`,
+    [uid, sqlTime(from), sqlTime(to), uid, sqlTime(from), sqlTime(to)])
   return r?.at ? parse(r.at) : null
 }
 

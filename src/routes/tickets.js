@@ -12,7 +12,7 @@ import crypto from 'node:crypto'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
-import { officeToday } from '../officeTime.js'
+import { officeToday, officeDateSql } from '../officeTime.js'
 import { pauseForTicket, resumeAfterTicket, stopAllTimers } from '../allotTimer.js'
 import { transcribe } from '../speech.js'
 import { aiGenerate } from '../aiHelper.js'
@@ -216,13 +216,14 @@ async function notifyAssignees(ticketMeta, project, empIds, assignedBy) {
 async function timerState(db, ticketId, userId) {
   const [open] = await db.query(
     'SELECT id, TIMESTAMPDIFF(SECOND, started_at, NOW()) AS running_for FROM ticket_time_logs WHERE ticket_id = ? AND user_id = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1', [ticketId, userId])
-  const [last] = await db.query("SELECT action FROM ticket_time_events WHERE ticket_id = ? AND user_id = ? AND action <> 'manual' ORDER BY id DESC LIMIT 1", [ticketId, userId])
+  const [last] = await db.query(`SELECT action, ${officeDateSql('at')} < ? AS old FROM ticket_time_events WHERE ticket_id = ? AND user_id = ? AND action <> 'manual' ORDER BY id DESC LIMIT 1`, [officeToday(), ticketId, userId])
   // Time of the current work session (since the last start), so the clock carries on after pause / resume.
   const [st] = await db.query("SELECT MAX(at) AS at FROM ticket_time_events WHERE ticket_id = ? AND user_id = ? AND action = 'start'", [ticketId, userId])
   const [sess] = st?.at ? await db.query(
     `SELECT COALESCE(SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END), 0) AS s
        FROM ticket_time_logs WHERE ticket_id = ? AND user_id = ? AND source = 'timer' AND started_at >= ? - INTERVAL 1 SECOND`, [ticketId, userId, st.at]) : [{ s: 0 }]
-  const state = open ? 'running' : last?.action === 'pause' ? 'paused' : 'idle'
+  // A pause left from an earlier day counts as not started: the ticket carries over and is simply started again.
+  const state = open ? 'running' : last?.action === 'pause' && !Number(last.old) ? 'paused' : 'idle'
   return { state, session_seconds: state === 'idle' ? 0 : Number(sess.s), running_for: open ? Number(open.running_for) : 0 }
 }
 
