@@ -7,6 +7,8 @@ import { z } from 'zod'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
+import { aiGenerate } from '../aiHelper.js'
+import { mailAdminsForApproval } from '../leaveMail.js'
 
 const r = Router()
 
@@ -21,7 +23,7 @@ const MAX_SPAN_DAYS = 62
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date.')
 const hm = z.string().regex(/^\d{2}:\d{2}$/, 'Pick a time.')
 const subject = z.string().trim().min(1, 'Subject is required.').max(160)
-const reason = z.string().trim().min(1, 'Reason is required.').max(2000)
+const reason = z.string().trim().min(1, 'Reason is required.').max(3000)
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
 const isoAdd = (iso, n) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10) }
@@ -154,12 +156,17 @@ r.get('/summary', requirePerm('leave', 'view'), async (req, res) => {
     `SELECT COUNT(*) AS n, COALESCE(SUM(minutes), 0) AS minutes FROM leave_requests
       WHERE user_id = ? AND type = 'permission' AND status IN ${COUNTED} AND DATE_FORMAT(from_date, '%Y-%m') = ?`, [req.user.id, ym])
   const approved = Number(row.approved), pending = Number(row.pending)
+  // Requests (leave + permission) this year, by status.
+  const [cnt] = await query(
+    `SELECT SUM(status = 'pending') AS pending, SUM(status = 'approved') AS approved, SUM(status = 'rejected') AS declined
+       FROM leave_requests WHERE user_id = ? AND YEAR(from_date) = ?`, [req.user.id, year])
   const byType = await balances(db, req.user.id, year)
   const quota = byType.reduce((n, t) => n + t.quota, 0)
   res.json({
     year, quota, approved, pending, used: approved + pending,
     remaining: quota - approved - pending, types: byType,
-    permissionsThisMonth: Number(perm.n), permissionMinutesThisMonth: Number(perm.minutes),
+    permissionsThisMonth: Number(perm.n),
+    requests: { pending: Number(cnt.pending) || 0, approved: Number(cnt.approved) || 0, declined: Number(cnt.declined) || 0 }, permissionMinutesThisMonth: Number(perm.minutes),
   })
 })
 
@@ -241,7 +248,7 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
       const { insertId } = await tx.query(
         `INSERT INTO leave_requests (user_id, type, leave_type_id, from_date, to_date, days, subject, reason) VALUES (?, 'leave', ?, ?, ?, ?, ?, ?)`,
         [req.user.id, b.leave_type_id, b.from_date, b.to_date, c.days, b.subject, b.reason])
-      return { id: insertId, days: c.days, remaining: c.remainingAfter, quota: c.quota }
+      return { id: insertId, days: c.days, remaining: c.remainingAfter, quota: c.quota, leave_type: c.leave_type }
     }
 
     // Permission: today or later; today only from the current time onwards.
@@ -262,7 +269,23 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
       [req.user.id, b.date, b.date, b.start_time, b.end_time, minutes, b.subject, b.reason])
     return { id: insertId, minutes }
   })
-  res.status(201).json(out)
+  // Every admin gets an approval email (never blocks the request).
+  const mailed = await mailAdminsForApproval(req.user.id, b.type === 'leave'
+    ? { ...b, days: out.days, leave_type: out.leave_type }
+    : { ...b, from_date: b.date, to_date: b.date, minutes: out.minutes }).catch(e => { console.error('leave approval mail:', e.message); return 0 })
+  res.status(201).json({ ...out, adminsMailed: mailed })
+})
+
+// AI: correct the body of a leave / permission letter (grammar, spelling, a polite professional tone).
+r.post('/polish', requirePerm('leave', 'create'), async (req, res) => {
+  const { text, kind } = z.object({ text: z.string().trim().min(1, 'Nothing to improve.').max(2000), kind: z.enum(['leave', 'permission']).default('leave') }).parse(req.body)
+  const out = await aiGenerate(
+    `You are editing the body of an employee's ${kind} request letter to their manager. Correct the grammar and spelling and make it clear, polite and professional English. Keep the meaning, dates, times and every fact exactly as given — do not add new facts, a greeting or a sign-off. Keep it about the same length. Output only the corrected text.
+
+Text:
+${text}`)
+  if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
+  res.json({ text: out.replace(/^["'\s]+|["'\s]+$/g, '') })
 })
 
 // Cancel. The applicant can withdraw their own request while it is pending.

@@ -142,19 +142,25 @@ const fields = {
   due_date: z.preprocess(v => (v === '' || v == null ? null : v), z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a valid date.').nullable()),
   assignee_ids: ids,
 }
-const createBody = z.object({ project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }), ...fields, links: linksField })
+// Raising a ticket needs its details.
+const createBody = z.object({ project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }), ...fields, description: z.string().trim().min(1, 'Details are required.').max(5000), links: linksField })
 const editBody = z.object(fields)
 
 // ---------- helpers ----------
 // Without edit access, people only see tickets assigned to them or raised by them.
 // Only admins see other people's data (owner's rule, 2026-12-01).
-const MINE_SQL = '(EXISTS (SELECT 1 FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = t.id AND e.user_id = ?))'
+// Everyone else: tickets assigned to them, plus every ticket on the projects they are assigned to.
+const MINE_SQL = `(EXISTS (SELECT 1 FROM employees me WHERE me.user_id = ? AND (
+    EXISTS (SELECT 1 FROM ticket_assignees a WHERE a.ticket_id = t.id AND a.employee_id = me.id)
+    OR EXISTS (SELECT 1 FROM project_master_members pm WHERE pm.project_id = t.project_id AND pm.employee_id = me.id))))`
 // Clients see every ticket on their own projects (and nothing else).
 const isClient = req => req.user?.role === 'client'
 // ...and only the tickets clients raised (internal ones stay internal).
 const CLIENT_SQL = "(t.source = 'client' AND t.project_id IN (SELECT project_id FROM project_clients WHERE user_id = ?))"
 const isAdmin = req => req.user?.role === 'admin'
 const isQa = req => !!req.user?.is_qa // their employee role is flagged QA / testing team
+// Admins and the testing team see every ticket.
+const seeAll = req => isAdmin(req) || (isQa(req) && !isClient(req))
 const scopeSql = req => (isClient(req) ? CLIENT_SQL : MINE_SQL)
 const noClient = req => { if (isClient(req)) throw fail(403, 'This is not available for client logins.') }
 const prefixOf = p => p.ticket_prefix || prefixFor(p.name)
@@ -162,7 +168,7 @@ async function getTicket(id, req) {
   const [t] = await query('SELECT * FROM tickets WHERE id = ?', [id])
   if (!t) throw fail(404, 'Ticket not found.')
   if (t.status === 'deleted') throw fail(404, 'Ticket not found.') // soft-deleted: hidden in the UI
-  if (req && !isAdmin(req)) {
+  if (req && !seeAll(req)) {
     const [ok] = await query(`SELECT 1 FROM tickets t WHERE t.id = ? AND ${scopeSql(req)}`, [t.id, req.user.id])
     if (!ok) throw fail(404, 'Ticket not found.')
   }
@@ -276,7 +282,7 @@ r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
   // the projects their assigned tickets are on. Admins get every project for both.
   let createProjects = projects
   let filterProjects = null
-  if (!isAdmin(req)) {
+  if (!seeAll(req)) {
     const empId = await myEmployeeId(req.user.id)
     createProjects = projects.filter(p => (byProject.get(p.id) || []).includes(empId))
     const fp = await query(
@@ -314,17 +320,33 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   if (q.due === 'overdue') { where.push(`t.due_date < ? AND t.status NOT IN ${DONE}`); params.push(officeToday()) }
   if (q.due === 'nodue') where.push('t.due_date IS NULL')
   // Raised by: client | internal (admins filter; clients only ever see their own).
-  if (['client', 'internal'].includes(q.source) && !isClient(req)) { where.push('t.source = ?'); params.push(q.source) }
   if (PRIORITIES.includes(q.priority)) { where.push('t.priority = ?'); params.push(q.priority) }
   if (q.q?.trim()) { where.push('(t.ticket_no LIKE ? OR t.title LIKE ?)'); params.push(`%${q.q.trim()}%`, `%${q.q.trim()}%`) }
   // Raised-on date range (inclusive). Everyone defaults to the current month on the UI side.
   const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '')
   if (isDate(q.from)) { where.push('t.created_at >= ?'); params.push(`${q.from} 00:00:00`) }
   if (isDate(q.to)) { where.push('t.created_at <= ?'); params.push(`${q.to} 23:59:59`) }
-  if (q.mine === '1' || !isAdmin(req)) {
+  if (q.mine === '1' || !seeAll(req)) {
     where.push(scopeSql(req))
     params.push(req.user.id)
   }
+  // Top cards (the same on every tab): per status and unassigned, each split into client / internal.
+  const cardRows = await query(
+    `SELECT t.status, t.source, COUNT(*) AS n, SUM(NOT EXISTS (SELECT 1 FROM ticket_assignees a WHERE a.ticket_id = t.id)) AS un
+       FROM tickets t ${where.length ? `WHERE ${where.join(' AND ')}` : ''} GROUP BY t.status, t.source`, params)
+  const blankSplit = () => ({ total: 0, client: 0, internal: 0 })
+  const cards = { all: blankSplit(), unassigned: blankSplit(), ...Object.fromEntries(STATUSES.map(x => [x, blankSplit()])) }
+  for (const c of cardRows) {
+    const n = Number(c.n), un = Number(c.un) || 0
+    for (const [k, v] of [['all', n], [c.status, n], ['unassigned', un]]) {
+      if (!cards[k]) continue
+      cards[k].total += v; cards[k][c.source] += v
+    }
+  }
+  const summary = { total: cards.all.total, client: cards.all.client, internal: cards.all.internal, unassigned: cards.unassigned.total }
+  // Tab: client / internal (clients only ever see client tickets anyway).
+  if (['client', 'internal'].includes(q.source) && !isClient(req)) { where.push('t.source = ?'); params.push(q.source) }
+  if (q.assigned === 'none') where.push('NOT EXISTS (SELECT 1 FROM ticket_assignees a WHERE a.ticket_id = t.id)')
   const base = where.length ? `WHERE ${where.join(' AND ')}` : ''
   const countRows = await query(`SELECT t.status, COUNT(*) AS n FROM tickets t ${base} GROUP BY t.status`, params)
   const counts = Object.fromEntries(STATUSES.map(s => [s, 0]))
@@ -334,6 +356,11 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   // Clients see In Progress and In Testing as one "In Progress".
   if (isClient(req) && q.status === 'in_progress') w2.push("t.status IN ('in_progress','in_testing')")
   else if (STATUSES.includes(q.status)) { w2.push('t.status = ?'); p2.push(q.status) }
+  // Pages: limit 10 / 25 / 50 / 100 (default 25).
+  const limit = [10, 25, 50, 100].includes(Number(q.limit)) ? Number(q.limit) : 25
+  const [{ n: matched }] = await query(`SELECT COUNT(*) AS n FROM tickets t ${w2.length ? `WHERE ${w2.join(' AND ')}` : ''}`, p2)
+  const pages = Math.max(1, Math.ceil(Number(matched) / limit))
+  const page = Math.min(Math.max(1, Number(q.page) || 1), pages)
   const rows = await query(
     `SELECT t.id, t.ticket_no, t.source, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at, t.created_by,
             p.name AS project_name,
@@ -343,14 +370,15 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
             (SELECT COUNT(*) FROM ticket_time_logs WHERE ticket_id = t.id AND ended_at IS NULL) AS running_timers
        FROM tickets t JOIN project_master p ON p.id = t.project_id
        ${w2.length ? `WHERE ${w2.join(' AND ')}` : ''}
-      ORDER BY t.created_at ${q.sort === 'asc' ? 'ASC' : 'DESC'}, t.id ${q.sort === 'asc' ? 'ASC' : 'DESC'}`, p2)
+      ORDER BY t.created_at ${q.sort === 'asc' ? 'ASC' : 'DESC'}, t.id ${q.sort === 'asc' ? 'ASC' : 'DESC'}
+      LIMIT ${limit} OFFSET ${(page - 1) * limit}`, p2)
   const tids = rows.map(t => t.id)
   const asg = tids.length ? await query(
     `SELECT a.ticket_id, e.id, e.name, e.photo, e.user_id FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE ${inList(tids, 'a.ticket_id')} ORDER BY e.name`, tids) : []
   const by = new Map()
   for (const a of asg) by.set(a.ticket_id, [...(by.get(a.ticket_id) || []), { id: a.id, name: a.name, photo: a.photo, user_id: a.user_id }])
   // is_mine: raised by or assigned to the signed-in user (they may drag it on the board).
-  res.json({ counts, total: Object.values(counts).reduce((a, b) => a + b, 0), tickets: rows.map(t => {
+  res.json({ counts, summary, cards, page, pages, limit, matched: Number(matched), total: Object.values(counts).reduce((a, b) => a + b, 0), tickets: rows.map(t => {
     const assignees = by.get(t.id) || []
     return { ...t, seconds: Number(t.seconds), running_timers: Number(t.running_timers), assignees, is_mine: t.created_by === req.user.id || assignees.some(a => a.user_id === req.user.id) }
   }) })
@@ -409,6 +437,40 @@ r.post('/', requirePerm('tickets', 'create'), receiveCreate, async (req, res) =>
     if (out.approval !== 'pending') notifyAssignees(ticketMeta, out.project, out.assignee_ids, req.user.name).catch(() => {})
     res.status(201).json({ id: out.id, ticket_no: out.ticket_no })
   } catch (e) { dropFiles(attFiles); dropVoice(voiceFiles); throw e }
+})
+
+// Assign an unassigned ticket to yourself (anyone on the team who can see it).
+r.post('/:id/assign-me', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  const t = await getTicket(req.params.id, req)
+  const me = await myEmployeeId(req.user.id)
+  if (!me) throw fail(400, 'Your login is not linked to an employee record.')
+  const [taken] = await query('SELECT 1 FROM ticket_assignees WHERE ticket_id = ?', [t.id])
+  if (taken) throw fail(409, 'This ticket has already been assigned. Refresh to see who has it.')
+  await transaction(async tx => {
+    await tx.query('INSERT INTO ticket_assignees (ticket_id, employee_id) VALUES (?, ?)', [t.id, me])
+    await log(tx, t.id, req.user.id, 'edited', `assigned to ${req.user.name} (self)`)
+  })
+  // The usual assignment email, to themselves.
+  const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
+  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, [me], req.user.name).catch(() => {})
+  res.json({ ok: true })
+})
+
+// Admin: set who a ticket is assigned to (from the list). Newly added people get the usual email.
+r.post('/:id/assignees', requirePerm('tickets', 'view'), async (req, res) => {
+  if (!isAdmin(req)) throw fail(403, 'Only an admin can assign tickets to others.')
+  const t = await getTicket(req.params.id, req)
+  const { employee_ids } = z.object({ employee_ids: ids }).parse(req.body)
+  const before = (await query('SELECT employee_id FROM ticket_assignees WHERE ticket_id = ?', [t.id])).map(r => r.employee_id)
+  await transaction(async tx => {
+    await setAssignees(tx, t.id, employee_ids)
+    await log(tx, t.id, req.user.id, 'edited', 'assignees')
+  })
+  const added = employee_ids.filter(id => !before.includes(id))
+  const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
+  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, added, req.user.name).catch(() => {})
+  res.json({ ok: true })
 })
 
 // Full detail.
@@ -473,7 +535,7 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
     activity,
     my_timer: await timerState({ query }, id, req.user.id),
     can: {
-      edit: !!p.edit || t.created_by === req.user.id,
+      edit: isAdmin(req) || t.created_by === req.user.id, // only an admin or whoever raised it
       status: t.status !== 'closed' ? (!!p.edit || assignee || t.created_by === req.user.id) : isAdmin(req),
       timer: assignee, // only assignees start / pause / stop the timer
       close: isAdmin(req), // only admins and clients close tickets
@@ -489,7 +551,7 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
   noClient(req)
   const t = await getTicket(req.params.id, req)
-  if (!perms(req).edit && t.created_by !== req.user.id) throw fail(403, 'Only the person who raised this ticket or an editor can change it.')
+  if (!isAdmin(req) && t.created_by !== req.user.id) throw fail(403, 'Only an admin or the person who raised this ticket can edit it.')
   const b = editBody.parse(req.body)
   // Approval follows the type: becoming "New work" starts it pending; moving off clears a pending one.
   let approval = t.approval
@@ -578,20 +640,7 @@ r.post('/:id/client-change', requirePerm('tickets', 'view'), receiveOneVoice, as
   } catch (e) { if (req.file?.path) fs.rm(req.file.path, { force: true }, () => {}); throw e }
 })
 
-// Soft delete: the ticket and all its records stay in the database (every logged second is kept and
-// still shows), it is only hidden from the UI by status = 'deleted'. Any running timers are stopped.
-r.delete('/:id', requirePerm('tickets', 'edit'), async (req, res) => {
-  const t = await getTicket(req.params.id, req)
-  if (t.status === 'deleted') return res.json({ ok: true })
-  await transaction(async tx => {
-    const users = await tx.query('SELECT DISTINCT user_id FROM ticket_time_events WHERE ticket_id = ?', [t.id])
-    // Stop everyone's running timer on this ticket (time kept), then soft-delete it.
-    await stopTimersFor(tx, t.id, t.ticket_no, users.map(u => u.user_id), 'Stopped automatically: ticket deleted')
-    await tx.query("UPDATE tickets SET status = 'deleted' WHERE id = ?", [t.id])
-    await log(tx, t.id, req.user.id, 'deleted', t.ticket_no)
-  })
-  res.json({ ok: true })
-})
+// Tickets are never deleted (owner's rule, 2026-12-08): close them instead.
 
 // Attachments.
 r.post('/:id/attachments', requirePerm('tickets', 'view'), receive, async (req, res) => {
