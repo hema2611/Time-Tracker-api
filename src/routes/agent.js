@@ -162,7 +162,7 @@ r.get('/today', requireDevice, async (req, res) => {
   const d = await dayFor(req.device.user_id, today())
   res.json({ status: d.status, firstIn: d.firstIn, place: d.location?.in?.label || d.location?.in?.place || null, workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes,
     awayWorkMinutes: d.awayWorkMinutes, idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces,
-    officeDayMinutes: d.officeDayMinutes, remainingMinutes: d.remainingMinutes, projects: await projectSplit(req.device.user_id, today()),
+    officeDayMinutes: d.officeDayMinutes, remainingMinutes: d.remainingMinutes, projects: await projectSplit(req.device.user_id, today(), d),
     at: new Date().toISOString() })
 })
 
@@ -289,7 +289,9 @@ r.post('/events', requireDevice, async (req, res) => {
     const pres = rows.filter(e => AWAY.includes(e.type) || BACK.includes(e.type))
       .sort((a, b) => new Date(a.at) - new Date(b.at)).pop()
     if (pres) {
-      try { await (AWAY.includes(pres.type) ? pauseIdle : resumeIdle)({ query }, req.device.user_id) } catch { /* best effort */ }
+      // Idle: the agent reports it after 10 min without input, with idleSince = the last input → pause from then.
+      const awayAt = pres.type === 'idle_start' && pres.detail?.idleSince ? pres.detail.idleSince : pres.at
+      try { await (AWAY.includes(pres.type) ? pauseIdle({ query }, req.device.user_id, awayAt) : resumeIdle({ query }, req.device.user_id)) } catch { /* best effort */ }
     }
   }
   // Every event the agent sent is confirmed, so it can drop them from its queue (future-dated ones are dropped too).

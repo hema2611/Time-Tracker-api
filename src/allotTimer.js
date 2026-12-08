@@ -72,17 +72,24 @@ export async function stopAllTimers(db, uid, note) {
 const AWAY_PAUSE = 'Paused automatically: idle or away from the desk'
 const AWAY_RESUME = 'Resumed automatically: back to work'
 
-export async function pauseIdle(db, uid) {
+// at = when the person actually went away (idle start is backdated by the agent to the last input),
+// so the ticket/task never keeps the idle minutes before the pause was noticed.
+export async function pauseIdle(db, uid, at = null) {
   let n = 0
+  const end = at ? new Date(at).toISOString().slice(0, 19).replace('T', ' ') : null
+  const stopAt = (table, where, args) => db.query(
+    `UPDATE ${table} SET ended_at = GREATEST(started_at, LEAST(UTC_TIMESTAMP(), COALESCE(?, UTC_TIMESTAMP()))),
+            seconds = TIMESTAMPDIFF(SECOND, started_at, GREATEST(started_at, LEAST(UTC_TIMESTAMP(), COALESCE(?, UTC_TIMESTAMP()))))
+      WHERE ended_at IS NULL AND ${where}`, [end, end, ...args])
   for (const p of await db.query('SELECT DISTINCT allotment_id, project_id, work_id FROM allot_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])) {
     const wCond = p.work_id !== null ? 'AND work_id = ?' : 'AND work_id IS NULL'
     const wArgs = p.work_id !== null ? [p.allotment_id, p.project_id, uid, p.work_id] : [p.allotment_id, p.project_id, uid]
-    await closeOpen(db, `allotment_id = ? AND project_id = ? AND user_id = ? ${wCond}`, wArgs)
+    await stopAt('allot_time_logs', `allotment_id = ? AND project_id = ? AND user_id = ? ${wCond}`, wArgs)
     await db.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, auto, note) VALUES (?, ?, ?, ?, 'pause', 1, ?)",
       [p.allotment_id, p.project_id, uid, p.work_id ?? null, AWAY_PAUSE]); n++
   }
   for (const t of await db.query('SELECT DISTINCT ticket_id FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])) {
-    await db.query('UPDATE ticket_time_logs SET ended_at = NOW(), seconds = TIMESTAMPDIFF(SECOND, started_at, NOW()) WHERE user_id = ? AND ticket_id = ? AND ended_at IS NULL', [uid, t.ticket_id])
+    await stopAt('ticket_time_logs', 'user_id = ? AND ticket_id = ?', [uid, t.ticket_id])
     await db.query("INSERT INTO ticket_time_events (ticket_id, user_id, action, note) VALUES (?, ?, 'pause', ?)", [t.ticket_id, uid, AWAY_PAUSE]); n++
   }
   return n
