@@ -11,9 +11,12 @@ export const MODULES = [
   { group: 'Masters', key: 'project_repository', label: 'Project Repository' },
   { group: 'Events', key: 'holiday_calendar', label: 'Holiday Calendar' },
   { group: 'Events', key: 'events', label: 'Events' },
-  { group: 'Work', key: 'attendance', label: 'Attendance' },
+  // Attendance: view only (nothing to create or edit here; the agent records the day).
+  { group: 'Work', key: 'attendance', label: 'Attendance', actions: ['view'] },
   // Leave & Permission: view = own requests, create = apply, edit = approve / reject others.
-  { group: 'Work', key: 'leave', label: 'Leave & Permission' },
+  { group: 'Work', key: 'leave', label: 'Leave & Permission', hint: 'Create = apply · Edit = approve / reject team requests' },
+  // Leave types: the yearly days per type (Casual, Sick…). Separate from approving requests.
+  { group: 'Work', key: 'leave_types', label: 'Leave Types', actions: ['edit'], hint: 'Edit = add / change leave types and their days' },
   // Reimbursements: view = own claims, create = submit, edit = see everyone's and set the payment status.
   { group: 'Work', key: 'reimbursements', label: 'Reimbursements' },
   // Work Allotment: view = work allotted to you, create = assign work, edit = see / change everyone's.
@@ -21,7 +24,10 @@ export const MODULES = [
   // Ticketing: view = see, log time, comment; create = raise; edit = change any ticket, status, delete.
   { group: 'Work', key: 'tickets', label: 'Ticketing System' },
 ]
+// `actions` = the boxes that mean something for that screen; missing = all three.
+for (const m of MODULES) m.actions ||= ['create', 'edit', 'view']
 export const MODULE_KEYS = MODULES.map(m => m.key)
+export const ACTIONS_FOR = Object.fromEntries(MODULES.map(m => [m.key, m.actions]))
 
 // A new role starts with these (view only); an admin can change them afterwards.
 export const DEFAULT_VIEW = ['holiday_calendar', 'events', 'attendance', 'leave', 'reimbursements', 'work_allotment', 'tickets']
@@ -58,6 +64,17 @@ export async function permissionsFor(user) {
     m.create ||= !!r.can_create
     m.edit ||= !!r.can_edit
     m.view ||= !!r.can_view || m.create || m.edit // creating or editing implies seeing the list
+  }
+  // Special access given to this person on top of their role (only while they still have an active employee record).
+  if (rows.length) {
+    const extra = await query('SELECT module_key, can_view, can_create, can_edit FROM user_permissions WHERE user_id = ?', [user.id])
+    for (const r of extra) {
+      const m = modules[r.module_key]
+      if (!m) continue
+      m.create ||= !!r.can_create
+      m.edit ||= !!r.can_edit
+      m.view ||= !!r.can_view || m.create || m.edit
+    }
   }
   return { admin: false, role: rows[0] ? { id: rows[0].role_id, name: rows[0].role_name } : null, modules }
 }

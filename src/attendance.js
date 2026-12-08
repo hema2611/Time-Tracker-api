@@ -4,6 +4,8 @@ import config from './config.js'
 import { query } from './db.js'
 
 const { tzOffsetMinutes, minBreakMinutes, gapMinutes, lateMinutes } = config.attendance
+// Office-time clock in 12-hour form (4:31 PM) for the texts people read.
+export const clock12 = ms => { const d = new Date(ms + tzOffsetMinutes * 60000); const h = d.getUTCHours(); return `${h % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}` }
 const unproductiveLimitMinutes = config.attendance.unproductiveLimitMinutes
 // Office hours (9 AM – 6 PM, 9 hours) and how long the agent may be silent in them before it is flagged.
 export const officeStartHour = +(process.env.OFFICE_START_HOUR || 9)
@@ -326,7 +328,8 @@ export function patternFlags(events, day) {
 
   // Sent late: events that reached the server long after they happened (offline, or edited before sending).
   const late = real.filter(e => e.receivedAt && e.receivedAt - e.at > lateMinutes * MIN)
-  if (late.length) flags.push({ code: 'sent_late', text: `Some of the day's activity was sent late (${late.length} updates, over ${lateMinutes} min after they happened). Usually the computer was offline for a while.` })
+  // A couple of late updates is normal (Wi-Fi drop); only flag when it happens a lot.
+  if (late.length >= 5) flags.push({ code: 'sent_late', text: `The computer was offline for a while, so ${late.length} updates reached the server late. The times are still correct.` })
 
   // PC clock: an event "happened" clearly after it arrived = the PC clock is ahead.
   const ahead = real.filter(e => e.receivedAt && e.at - e.receivedAt > 2 * MIN)
@@ -393,15 +396,18 @@ async function dayFlags(userId, events, day, start, end) {
   const { flags, aiBeats, hasSignals } = patternFlags(events, day)
 
   // Network: addresses used today vs the last 14 days.
-  const today = [...new Set(events.map(e => e.ip).filter(Boolean))]
-  if (today.length > 1) flags.push({ code: 'many_networks', text: `Worked from ${today.length} different internet connections today (${today.join(', ')}).` })
+  // Local addresses (this PC itself, home/office routers) are not internet connections: leave them out.
+  const local = ip => /^(::1|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::ffff:127\.|fe80:)/i.test(ip)
+  const today = [...new Set(events.map(e => e.ip).filter(ip => ip && !local(ip)))]
+  if (today.length > 1) flags.push({ code: 'many_networks', text: `Used ${today.length} different internet connections today (for example office and home Wi-Fi, or a phone hotspot).` })
   if (today.length) {
     const before = await query(
       'SELECT DISTINCT ip FROM activity_events WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ? AND ip IS NOT NULL',
       [userId, dbTime(start - 14 * 24 * 60 * MIN), dbTime(start)])
     const known = new Set(before.map(r => r.ip))
     const fresh = today.filter(ip => !known.has(ip))
-    if (before.length && fresh.length) flags.push({ code: 'new_network', text: `Worked from a new internet connection, not used in the last 2 weeks (${fresh.join(', ')}).` })
+    // New-connection hint: turned off (not useful to admins). Kept for later.
+    if (false && before.length && fresh.length) flags.push({ code: 'new_network', text: `Used an internet connection today that this person has not used in the last 2 weeks.` })
   }
 
   // Agent silent during office hours today (ended, uninstalled, blocked, or the PC switched off) after the person started.
@@ -410,20 +416,27 @@ async function dayFlags(userId, events, day, start, end) {
     const hour = new Date(now + tzOffsetMinutes * MIN).getUTCHours()
     const lastAt = Math.max(...events.map(e => e.at))
     if (hour >= officeStartHour && hour < officeEndHour && now - lastAt > silentMinutes * MIN) {
-      const since = new Date(lastAt + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
+      const since = clock12(lastAt)
       flags.push({ code: 'silent', text: `No word from the agent since ${since} (${Math.round((now - lastAt) / MIN)} min) during office hours. The computer or the agent may be off.` })
     }
   }
 
   // Agent removed or installed again today (reported by the uninstaller / the agent itself).
-  const at = ms => new Date(ms + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
+  const at = clock12
   const removed = events.filter(e => e.type === 'agent_uninstall')
   if (removed.length) flags.push({ code: 'uninstalled', text: `The agent was uninstalled at ${removed.map(e => at(e.at)).join(', ')}.` })
   const again = events.filter(e => e.type === 'agent_installed' && (e.inst?.kind === 'reinstall' || (e.inst?.kind === 'first' && removed.length)))
   if (again.length) flags.push({ code: 'reinstalled', text: `The agent was installed again at ${again.map(e => at(e.at)).join(', ')}.` })
 
   // Not tracked: stretches in office hours with no word from the agent, and why it stopped (if it said).
-  const gaps = untrackedGaps(events, start, Math.min(now, end))
+  // A silent stretch the person explained afterwards (lunch, meeting… from the break question) is not "not tracked":
+  // only the unexplained parts are kept, and only if still longer than the silence limit.
+  const explained = (day.pieces || []).filter(p => p.kind === 'break' || p.kind === 'away_work').map(p => [Date.parse(p.start), Date.parse(p.end)])
+  const gaps = untrackedGaps(events, start, Math.min(now, end)).flatMap(g => {
+    let parts = [[g.from, g.to]]
+    for (const [a, b] of explained) parts = parts.flatMap(([x, y]) => b <= x || a >= y ? [[x, y]] : [[x, Math.min(a, y)], [Math.max(b, x), y]])
+    return parts.filter(([x, y]) => y - x > silentMinutes * MIN).map(([from, to]) => ({ ...g, from, to, minutes: Math.round((to - from) / MIN) }))
+  })
   if (gaps.length) {
     const mins = gaps.reduce((s, g) => s + g.minutes, 0)
     flags.push({ code: 'untracked', text: `Not tracked for ${mins} min in office hours: ` +
@@ -508,7 +521,7 @@ export function manualSummary(m, day, offices, dayEnd, now = Date.now(), rawEven
     beforeDesk = Math.max(0, Math.round((until - m.in.at) / MIN))
   }
   const afterDesk = m.out && deskOut ? Math.max(0, Math.round((m.out.at - deskOut) / MIN)) : 0
-  const clock = ms => new Date(ms + tzOffsetMinutes * MIN).toISOString().slice(11, 16)
+  const clock = clock12
   const flags = []
   if (m.in && !deskIn && beforeDesk >= checkinGapFlagMinutes) {
     flags.push({ code: 'checkin_no_pc', text: `Checked in on the phone at ${clock(m.in.at)}, but the PC has not been used since (${beforeDesk} min).` })

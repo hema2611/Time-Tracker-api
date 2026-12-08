@@ -4,7 +4,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
 import ExcelJS from 'exceljs'
-import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit, workSplit } from '../attendance.js'
+import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit, workSplit, clock12 } from '../attendance.js'
 import { stopAllTimers } from '../allotTimer.js'
 import { kick } from '../agentSockets.js'
 import { tellDevices } from '../realtime.js'
@@ -238,16 +238,17 @@ r.get('/team', async (req, res) => {
     `SELECT u.id, u.name, u.role, COUNT(d.id) AS devices
        FROM users u LEFT JOIN agent_devices d ON d.user_id = u.id AND d.revoked_at IS NULL
       WHERE u.${IN_TRACKED} AND u.status = 'active' GROUP BY u.id ORDER BY u.name`, TRACKED)
-  const rows = []
-  for (const p of people) {
-    const d = await dayFor(p.id, date)
-    rows.push({ id: p.id, name: p.name, role: p.role, hasAgent: p.devices > 0,
+  // Everyone's day at the same time (one after another took ~1 s per person).
+  const days = await Promise.all(people.map(p => dayFor(p.id, date)))
+  const rows = people.map((p, i) => {
+    const d = days[i]
+    return { id: p.id, name: p.name, role: p.role, hasAgent: p.devices > 0,
       status: date === today() ? d.status : null, firstIn: d.firstIn, lastOut: d.lastOut, stillWorking: d.stillWorking,
       workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes, awayWorkMinutes: d.awayWorkMinutes, awayWork: d.awayWork,
       idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, offlineMinutes: d.offlineMinutes, flags: d.flags,
       unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location, manual: d.manual, official: d.official,
-      claudeMinutes: d.claudeMinutes, officeDayMinutes: d.officeDayMinutes, extension: d.extension })
-  }
+      claudeMinutes: d.claudeMinutes, officeDayMinutes: d.officeDayMinutes, extension: d.extension }
+  })
   // Pending "sign in only for this person" exceptions, so an admin can see and cancel them even after
   // the logged-out device has gone from the lists.
   const reservations = await query(
@@ -267,7 +268,7 @@ r.get('/month', async (req, res) => {
     : tracked(req.user.role) ? [{ id: req.user.id, name: req.user.name, role: req.user.role }] : []
 
   const off = config.attendance.tzOffsetMinutes * 60 * 1000
-  const clock = s => s ? new Date(Date.parse(s) + off).toISOString().slice(11, 16) : ''
+  const clock = s => s ? clock12(Date.parse(s)) : '' // 12-hour, office time
   const rows = [], totals = [], away = [], unprod = [], items = []
   for (const p of people) {
     const days = await monthFor(p.id, month)
