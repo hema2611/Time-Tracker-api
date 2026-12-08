@@ -45,67 +45,89 @@ const dateStr = z.preprocess(d, z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a v
 const reqDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'This date is required.')
 const text = max => z.preprocess(d, z.string().trim().max(max).nullable())
 
+// Assets: a laptop comes with laptop accessories, a desktop with desktop parts.
+export const LAPTOP_ASSETS = ['charger', 'mouse', 'keyboard', 'laptop_bag', 'headset']
+export const DESKTOP_ASSETS = ['cpu', 'monitor', 'keyboard', 'mouse', 'power_cable', 'hdmi_cable', 'vga_cable', 'lan_cable', 'ups', 'webcam', 'headset', 'speakers']
+const ALL_ASSETS = [...new Set([...LAPTOP_ASSETS, ...DESKTOP_ASSETS])]
+const mobile = msg => z.string({ message: msg }).regex(/^\d{10}$/, msg)
+const reqText = (max, msg) => z.string({ message: msg }).trim().min(1, msg).max(max)
+
 const empSchema = z.object({
-  emp_no: z.string().trim().min(1, 'Employee number is required.').max(40),
-  name: z.string().trim().min(1, 'Full name is required.').max(160),
+  emp_no: reqText(40, 'Employee No is required.'),
+  name: reqText(160, 'Full Name is required.'),
   email: z.string({ message: 'Email is required.' }).trim().toLowerCase().min(1, 'Email is required.').max(190).email('Enter a valid email address.'),
-  // Basic information — all required
-  date_of_birth: reqDate,
-  blood_group: z.enum(['A+', 'A-', 'A1+', 'A1-', 'A2+', 'A2-', 'B+', 'B-', 'AB+', 'AB-', 'A1B+', 'A1B-', 'A2B+', 'A2B-', 'O+', 'O-'], { message: 'Select a blood group.' }),
-  phone: z.string().regex(/^\d{10}$/, 'Enter a 10-digit mobile number.'),
-  emergency_contact: z.string().regex(/^\d{10}$/, 'Enter a 10-digit mobile number.'),
-  emergency_contact_name: z.string().trim().min(1, 'Emergency contact name is required.').max(160),
-  address: z.string().trim().min(1, 'Address is required.').max(500),
-  // Assets — all optional
-  laptop_type: z.preprocess(d, z.enum(['office', 'personal']).nullable()),
-  laptop_code: text(80),
-  assets: z.preprocess(v => (Array.isArray(v) ? v : []), z.array(z.enum(['charger', 'mouse', 'keyboard', 'laptop_bag'])))
-    .transform(a => (a.length ? JSON.stringify([...new Set(a)]) : null)),
-  aadhar_no: z.string().regex(/^\d{12}$/, 'Enter a 12-digit Aadhaar number.'),
   photo: text(255), // optional
-  // Professional information
+  // Basic information
+  date_of_birth: reqDate,
+  gender: z.enum(['male', 'female', 'other'], { message: 'Select a gender.' }),
+  marital_status: z.enum(['single', 'married', 'divorced', 'widowed'], { message: 'Select a marital status.' }),
+  blood_group: z.enum(['A+', 'A-', 'A1+', 'A1-', 'A2+', 'A2-', 'B+', 'B-', 'AB+', 'AB-', 'A1B+', 'A1B-', 'A2B+', 'A2B-', 'O+', 'O-'], { message: 'Select a blood group.' }),
+  phone: mobile('Enter a 10-digit mobile no.'),
+  aadhar_no: z.string({ message: 'Enter a 12-digit Aadhaar no.' }).regex(/^\d{12}$/, 'Enter a 12-digit Aadhaar no.'),
+  qualification: reqText(160, 'Qualification is required.'),
+  experience_years: z.preprocess(v => (v === '' || v == null ? undefined : Number(v)),
+    z.number({ message: 'Enter total years of experience.' }).min(0, 'Enter a valid number of years.').max(60, 'Enter a valid number of years.')),
+  address: reqText(500, 'Door No & Street is required.'),
+  city: reqText(80, 'City is required.'),
+  state: reqText(80, 'State is required.'),
+  pincode: z.string({ message: 'Enter a 6-digit pincode.' }).regex(/^\d{6}$/, 'Enter a 6-digit pincode.'),
+  // Emergency information
+  emergency_contact_name: reqText(160, 'Emergency Contact Name is required.'),
+  emergency_contact: mobile('Enter a 10-digit mobile no.'),
+  // Professional information (status is not on the form: new = active; Deactivate / Activate change it)
+  department_id: z.preprocess(v => (v === '' || v == null ? null : Number(v)), z.number({ message: 'Select a department.' }).int().positive()),
   role_id: z.preprocess(v => (v === '' || v == null ? null : Number(v)), z.number({ message: 'Select a role.' }).int().positive()),
   join_date: reqDate,
-  last_date: dateStr, // optional
-  status: z.enum(['active', 'inactive', 'notice_period', 'resigned', 'terminated']).default('active'),
+  pay_scale: text(80), // optional
   // is_admin is not edited here: it is changed directly in the database.
-  // Login: both or neither. Email signs in; access role decides what they can open and whether attendance is tracked.
-  email: z.preprocess(v => (v === '' || v == null ? null : String(v).trim().toLowerCase()), z.string().email('Enter a valid email.').max(190).nullable()),
   access_role: z.preprocess(d, z.enum(['admin', 'tl', 'developer', 'designer', 'tester'], { message: 'Select an access role.' }).nullable()),
-  // Banking information — all optional
-  bank_name: text(120),
-  account_no: text(34),
-  ifsc: text(15),
-  branch_name: text(120),
+  // Banking information — required
+  bank_name: reqText(120, 'Bank Name is required.'),
+  account_no: z.string({ message: 'Enter the account no.' }).trim().regex(/^\d{6,20}$/, 'Enter a valid account no (digits only).'),
+  ifsc: z.string({ message: 'Enter the IFSC code.' }).trim().toUpperCase().regex(/^[A-Z]{4}0[A-Z0-9]{6}$/, 'Enter a valid IFSC code, e.g. HDFC0001234.'),
+  branch_name: reqText(120, 'Branch Name is required.'),
+  // Assets — required: the system type; its code for office laptops and desktops; the accessories handed over
+  laptop_type: z.enum(['office', 'personal', 'desktop'], { message: 'Select the system.' }),
+  laptop_code: text(80),
+  assets: z.preprocess(v => (Array.isArray(v) ? v : []), z.array(z.enum(ALL_ASSETS)))
+    .transform(a => (a.length ? JSON.stringify([...new Set(a)]) : null)),
 })
+// The role must be one of the department's roles.
+async function checkRole(body) {
+  const [role] = await query('SELECT department_id FROM roles WHERE id = ?', [body.role_id])
+  if (!role) throw Object.assign(new Error('Select a role.'), { status: 400 })
+  if (role.department_id !== body.department_id) throw Object.assign(new Error('This role is not in the selected department.'), { status: 400 })
+}
+const parse = b => {
+  const body = empSchema.parse(b)
+  if (body.laptop_type === 'personal') body.laptop_code = null
+  // Only the accessories that belong to the chosen system are kept.
+  const fits = body.laptop_type === 'desktop' ? DESKTOP_ASSETS : LAPTOP_ASSETS
+  if (body.assets) { const a = JSON.parse(body.assets).filter(x => fits.includes(x)); body.assets = a.length ? JSON.stringify(a) : null }
+  return body
+}
 
-// ---- My profile: any signed-in user sees and edits their whole employee record ----
-// (Only is_admin and the login link stay out of reach; is_admin is changed in the database.)
-const PROFILE_COLS = ['emp_no', 'name', 'email', 'photo', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact_name', 'emergency_contact', 'address', 'aadhar_no',
-  'role_id', 'status', 'join_date', 'last_date', 'laptop_type', 'laptop_code', 'assets', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+// ---- My profile: any signed-in user sees their whole employee record and edits all of it except
+// Employee No, Role and Joining Date (and status, which only Deactivate / Activate change). ----
+const LOCKED = ['emp_no', 'department_id', 'role_id', 'join_date', 'access_role']
+const PROFILE_COLS = Object.keys(empSchema.shape).filter(c => !LOCKED.includes(c))
 r.get('/me', async (req, res) => {
   const [row] = await query(
-    `SELECT e.id, e.emp_no, e.name, e.email, e.photo, DATE_FORMAT(e.date_of_birth, '%Y-%m-%d') AS date_of_birth, e.blood_group, e.phone,
-            e.emergency_contact_name, e.emergency_contact, e.address, e.aadhar_no, e.bank_name, e.account_no, e.ifsc, e.branch_name,
-            DATE_FORMAT(e.join_date, '%Y-%m-%d') AS join_date, DATE_FORMAT(e.last_date, '%Y-%m-%d') AS last_date, e.status, e.role_id,
-            e.laptop_type, e.laptop_code, e.assets, r.name AS role_name
-       FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ?`, [req.user.id])
+    `SELECT e.*, DATE_FORMAT(e.date_of_birth, '%Y-%m-%d') AS date_of_birth, DATE_FORMAT(e.join_date, '%Y-%m-%d') AS join_date,
+            r.name AS role_name, d.name AS department_name
+       FROM employees e LEFT JOIN roles r ON r.id = e.role_id LEFT JOIN departments d ON d.id = e.department_id WHERE e.user_id = ?`, [req.user.id])
+  if (row) for (const k of ['login_pin', 'user_id', 'is_admin']) delete row[k]
   res.json({ profile: row || null })
 })
-// Same rules as the admin's form (empSchema), every field.
-const profileSchema = empSchema.pick(Object.fromEntries(PROFILE_COLS.map(c => [c, true]))).extend({
-  email: z.string({ message: 'Email is required.' }).trim().toLowerCase().min(1, 'Email is required.').max(190).email('Enter a valid email address.'),
-})
 r.put('/me', async (req, res) => {
-  const body = profileSchema.parse(req.body)
-  const [emp] = await query('SELECT id, user_id FROM employees WHERE user_id = ?', [req.user.id])
+  const [emp] = await query('SELECT * FROM employees WHERE user_id = ?', [req.user.id])
   if (!emp) return res.status(404).json({ error: 'No employee record is linked to your login.' })
-  const [dupNo] = await query('SELECT id FROM employees WHERE emp_no = ? AND id <> ?', [body.emp_no, emp.id])
-  if (dupNo) return res.status(409).json({ error: 'Another employee already has this employee number.' })
+  // The locked fields come from the record, so the same rules as the admin's form apply to the rest.
+  const body = parse({ ...req.body, emp_no: emp.emp_no, role_id: emp.role_id, join_date: String(emp.join_date).slice(0, 10), access_role: emp.access_role, department_id: emp.department_id })
   const [dupMail] = await query('SELECT id FROM users WHERE email = ? AND id <> ?', [body.email, req.user.id])
   if (dupMail) return res.status(409).json({ error: 'This email is already used by another login.' })
   await transaction(async db => {
-    await db.query(`UPDATE employees SET ${PROFILE_COLS.map(c => `${c} = ?`).join(', ')} WHERE id = ?`, [...PROFILE_COLS.map(c => body[c]), emp.id])
+    await db.query(`UPDATE employees SET ${PROFILE_COLS.map(c => `${c} = ?`).join(', ')} WHERE id = ?`, [...PROFILE_COLS.map(c => body[c] ?? null), emp.id])
     // The login carries the same name and email (they sign in with the PIN; email is where it is mailed).
     await db.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [body.name, body.email, req.user.id])
     await audit(db, req, 'profile_updated', 'employee', emp.id, {})
@@ -121,8 +143,9 @@ r.post('/me/photo', upload.single('file'), async (req, res) => {
 // Everything below is the Employee master itself: admin only.
 r.use(requireAuth, requireRole('admin'))
 
-// access_role is written here; user_id is set by syncLogin (the employee's login) below.
-const COLS = ['emp_no', 'name', 'email', 'access_role', 'date_of_birth', 'blood_group', 'phone', 'emergency_contact', 'emergency_contact_name', 'address', 'laptop_type', 'laptop_code', 'assets', 'aadhar_no', 'photo', 'role_id', 'join_date', 'last_date', 'status', 'bank_name', 'account_no', 'ifsc', 'branch_name']
+// Columns the admin's form writes. Status is set to active on add and changed only by Deactivate / Activate;
+// user_id is set by syncLogin (the employee's login) below.
+const COLS = Object.keys(empSchema.shape)
 
 // Photo upload -> returns the stored filename, which the form then saves on the employee.
 r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('file'), async (req, res) => {
@@ -133,12 +156,14 @@ r.post('/photo', requirePerm('employees', ['create', 'edit']), upload.single('fi
 
 r.get('/', requirePerm('employees', 'view'), async (req, res) => {
   const rows = await query(
-    `SELECT e.*, r.name AS role_name, u.status AS login_status, u.last_login_at, u.must_change_password
+    `SELECT e.*, r.name AS role_name, d.name AS department_name, u.status AS login_status, u.last_login_at, u.must_change_password
        FROM employees e
        LEFT JOIN roles r ON r.id = e.role_id
+       LEFT JOIN departments d ON d.id = e.department_id
        LEFT JOIN users u ON u.id = e.user_id
       ORDER BY e.created_at DESC`,
   )
+  for (const e of rows) delete e.login_pin // the PIN is only ever emailed to the employee
   res.json({ employees: rows })
 })
 
@@ -148,6 +173,7 @@ r.get('/:id', requirePerm('employees', 'view'), async (req, res) => {
     [req.params.id],
   )
   if (!row) return res.status(404).json({ error: 'Employee not found.' })
+  delete row.login_pin
   res.json({ employee: row })
 })
 
@@ -156,7 +182,8 @@ const loginOpen = status => status === 'active' || status === 'notice_period'
 const fail = (status, message) => Object.assign(new Error(message), { status })
 
 // Creates, links or updates the login that belongs to this employee.
-// Returns a temporary password only when a new login was made.
+// Returns { mailed } when a new PIN was made and emailed (true = sent); null when no PIN was made.
+// The PIN itself never goes back to the portal: only the employee gets it, by email.
 async function syncLogin(db, req, empId, body) {
   // The form no longer asks for an access role: an email alone gives a regular login
   // (an existing employee keeps the access role they already have).
@@ -194,8 +221,7 @@ async function syncLogin(db, req, empId, body) {
     const [has] = await db.query('SELECT login_pin FROM employees WHERE id = ?', [empId])
     if (has?.login_pin) return null
     const pin = await setPin(db, userId)
-    if (status === 'active') await mailPin({ name: body.name, email: body.email }, pin)
-    return pin
+    return { mailed: status === 'active' ? await mailPin({ name: body.name, email: body.email }, pin) : false }
   }
   // New login: a 4-digit PIN, emailed to the employee (and shown once to the admin).
   const { insertId } = await db.query(
@@ -204,24 +230,23 @@ async function syncLogin(db, req, empId, body) {
   await db.query('UPDATE employees SET user_id = ? WHERE id = ?', [insertId, empId])
   const pin = await setPin(db, insertId)
   await audit(db, req, 'login_created', 'user', insertId, { employee: empId, role: body.access_role })
-  if (status === 'active') await mailPin({ name: body.name, email: body.email }, pin)
-  return pin
+  return { mailed: status === 'active' ? await mailPin({ name: body.name, email: body.email }, pin) : false }
 }
 
 const dupMessage = e => e.code !== 'ER_DUP_ENTRY' ? null
   : /email/.test(e.sqlMessage || '') ? 'Another employee already uses this email.' : 'An employee with this number already exists.'
 
-const parse = b => { const body = empSchema.parse(b); if (body.laptop_type !== 'office') body.laptop_code = null; return body }
 
 r.post('/', requirePerm('employees', 'create'), async (req, res) => {
-  const body = parse(req.body)
+  const body = { ...parse(req.body), status: 'active' } // a new employee is always active
+  await checkRole(body)
   try {
     const out = await transaction(async db => {
       const { insertId } = await db.query(
-        `INSERT INTO employees (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')})`,
+        `INSERT INTO employees (${COLS.join(', ')}, status) VALUES (${COLS.map(() => '?').join(', ')}, 'active')`,
         COLS.map(c => body[c] ?? null),
       )
-      return { id: insertId, tempPassword: await syncLogin(db, req, insertId, body) }
+      return { id: insertId, pin: await syncLogin(db, req, insertId, body) }
     })
     res.status(201).json(out)
   } catch (e) {
@@ -233,6 +258,10 @@ r.post('/', requirePerm('employees', 'create'), async (req, res) => {
 
 r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
   const body = parse(req.body)
+  await checkRole(body)
+  const [cur] = await query('SELECT status FROM employees WHERE id = ?', [req.params.id])
+  if (!cur) return res.status(404).json({ error: 'Employee not found.' })
+  body.status = cur.status // editing never changes the status; Deactivate / Activate do
   try {
     const out = await transaction(async db => {
       const { affectedRows } = await db.query(
@@ -240,7 +269,7 @@ r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
         [...COLS.map(c => body[c] ?? null), req.params.id],
       )
       if (!affectedRows) throw fail(404, 'Employee not found.')
-      return { ok: true, tempPassword: await syncLogin(db, req, +req.params.id, body) }
+      return { ok: true, pin: await syncLogin(db, req, +req.params.id, body) }
     })
     res.json(out)
   } catch (e) {
@@ -252,16 +281,30 @@ r.put('/:id', requirePerm('employees', 'edit'), async (req, res) => {
 
 // No admin "new PIN": a PIN changes only through Forgot PIN on the sign-in page (owner's rule, 2026-12-01).
 
-// Deleting an employee closes their login (kept for attendance history), then removes the record.
-r.delete('/:id', requirePerm('employees', 'edit'), async (req, res) => {
-  const [emp] = await query('SELECT user_id FROM employees WHERE id = ?', [req.params.id])
-  if (!emp) return res.status(404).json({ error: 'Employee not found.' })
-  if (emp.user_id && emp.user_id === req.user.id) return res.status(400).json({ error: 'You cannot delete your own employee record.' })
-  await transaction(async db => {
-    if (emp.user_id) await db.query("UPDATE users SET status = 'deactivated' WHERE id = ?", [emp.user_id])
-    await db.query('DELETE FROM employees WHERE id = ?', [req.params.id])
+// Deactivate / Activate a profile. Deactivated = status inactive and the login closed (history is kept).
+// Every change is logged in employee_status_logs. Employees are never deleted.
+for (const [path, status, action] of [['deactivate', 'inactive', 'deactivated'], ['activate', 'active', 'activated']]) {
+  r.post(`/:id/${path}`, requirePerm('employees', 'edit'), async (req, res) => {
+    const [emp] = await query('SELECT id, user_id, status FROM employees WHERE id = ?', [req.params.id])
+    if (!emp) return res.status(404).json({ error: 'Employee not found.' })
+    if (action === 'deactivated' && emp.user_id && emp.user_id === req.user.id) return res.status(400).json({ error: 'You cannot deactivate your own profile.' })
+    if (emp.status === status) return res.json({ ok: true, status })
+    await transaction(async db => {
+      await db.query('UPDATE employees SET status = ? WHERE id = ?', [status, emp.id])
+      if (emp.user_id) await db.query('UPDATE users SET status = ? WHERE id = ?', [action === 'deactivated' ? 'deactivated' : 'active', emp.user_id])
+      await db.query('INSERT INTO employee_status_logs (employee_id, action, by_user_id) VALUES (?, ?, ?)', [emp.id, action, req.user.id])
+      await audit(db, req, `employee_${action}`, 'employee', emp.id, {})
+    })
+    res.json({ ok: true, status })
   })
-  res.json({ ok: true })
+}
+
+// When the profile was deactivated / activated, and by whom (newest first).
+r.get('/:id/status-log', requirePerm('employees', 'view'), async (req, res) => {
+  const rows = await query(
+    `SELECT l.action, l.at, u.name AS by_name FROM employee_status_logs l LEFT JOIN users u ON u.id = l.by_user_id
+      WHERE l.employee_id = ? ORDER BY l.at DESC, l.id DESC`, [req.params.id])
+  res.json({ log: rows })
 })
 
 export default r

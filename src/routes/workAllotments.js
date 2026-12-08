@@ -19,7 +19,10 @@ const LOCAL = col => `DATE(CONVERT_TZ(${col}, '+00:00', '${TZ}'))`
 const TODAY = `DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '${TZ}'))`
 
 const r = Router()
-export const TEAMS = { website: 'Website Team', application: 'Application Development', both: 'Website & Application', administration: 'Administration' }
+// Work is allotted per department (Department master). { id: name } of every department, for labels.
+async function departmentNames() {
+  return Object.fromEntries((await query('SELECT id, name FROM departments ORDER BY name')).map(d => [d.id, d.name]))
+}
 
 const newId = () => randomBytes(3).toString('hex') // 6-char hex, stable per session
 
@@ -59,7 +62,7 @@ const item = z.object({
     .refine(a => a.length > 0, 'Enter at least one work for each project.').refine(a => a.length <= 50, 'At most 50 works per project.'),
 })
 const body = z.object({
-  team: z.enum(Object.keys(TEAMS), { errorMap: () => ({ message: 'Pick a team.' }) }),
+  department_id: z.coerce.number({ message: 'Select a department.' }).int().positive({ message: 'Select a department.' }),
   items: z.array(item).min(1, 'Add at least one project.').max(30),
 }).superRefine((v, ctx) => {
   const seen = new Set()
@@ -85,11 +88,13 @@ r.post('/polish', requirePerm('work_allotment', 'view'), async (req, res) => {
 
 // ---- Options ----
 r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req, res) => {
-  const [projects, employees] = await Promise.all([
+  const [projects, employees, departments] = await Promise.all([
     query("SELECT id, name, client_name FROM project_master WHERE status = 'active' ORDER BY name"),
-    query("SELECT id, name, emp_no, photo FROM employees WHERE status NOT IN ('resigned','terminated') ORDER BY name"),
+    // department_id: the allotment form lists only the chosen department's people (every role in it).
+    query("SELECT e.id, e.name, e.emp_no, e.photo, e.department_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated','inactive') ORDER BY e.name"),
+    query("SELECT id, name FROM departments WHERE status = 'active' ORDER BY name"),
   ])
-  res.json({ teams: TEAMS, projects, employees })
+  res.json({ departments, projects, employees })
 })
 
 // ---- List (admin: all allotments; non-admin: forwarded to my-tasks) ----
@@ -161,7 +166,7 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
   const mine = req.query.scope === 'mine' || !isAdmin(req)
   const ctx = { mine, myEmp, userId: req.user.id, p }
 
-  // Scope (who can see which allotments) + optional team filter — applies to today's rows and carry-over.
+  // Scope (who can see which allotments) + optional department filter — applies to today's rows and carry-over.
   const scope = [], sparams = []
   if (mine) {
     scope.push('EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?)')
@@ -170,11 +175,11 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
     scope.push('(a.created_by = ? OR EXISTS (SELECT 1 FROM work_allotment_items i2 JOIN work_allotment_members m2 ON m2.item_id = i2.id WHERE i2.allotment_id = a.id AND m2.employee_id = ?))')
     sparams.push(req.user.id, myEmp)
   }
-  if (TEAMS[req.query.team]) { scope.push('a.team = ?'); sparams.push(req.query.team) }
+  if (Number(req.query.department_id)) { scope.push('a.department_id = ?'); sparams.push(Number(req.query.department_id)) }
 
   const dateReq = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : null
   const viewingToday = !dateReq || dateReq === serverTodayISO()
-  const SEL = `SELECT a.id, a.team, a.self_allotted, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name,
+  const SEL = `SELECT a.id, a.department_id, a.self_allotted, a.created_by, a.created_at, a.updated_at, u.name AS created_by_name,
                       ${LOCAL('a.created_at')} = ${TODAY} AS is_today, ${LOCAL('a.created_at')} AS allot_date
                  FROM work_allotments a LEFT JOIN users u ON u.id = a.created_by`
 
@@ -194,7 +199,7 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
     buildAllotments(primaryRows, ctx),
     buildAllotments(carryRows, ctx, { carry: true }),
   ])
-  res.json({ teams: TEAMS, allotments: [...primary, ...carry] })
+  res.json({ departments: await departmentNames(), allotments: [...primary, ...carry] })
 })
 
 // ---- My Tasks: consolidated view for non-admins ----
@@ -425,7 +430,7 @@ async function stopRemoved(tx, allotmentId) {
 r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
   const b = body.parse(req.body)
   const id = await transaction(async tx => {
-    const { insertId } = await tx.query('INSERT INTO work_allotments (team, created_by) VALUES (?, ?)', [b.team, req.user.id])
+    const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by) VALUES (?, ?)', [b.department_id, req.user.id])
     await save(tx, insertId, b)
     return insertId
   })
@@ -434,7 +439,7 @@ r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
 
 // ---- Self-allot ----
 async function myself(req) {
-  const [e] = await query('SELECT e.id, r.team FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ? LIMIT 1', [req.user.id])
+  const [e] = await query('SELECT e.id, e.department_id, d.name AS department_name FROM employees e LEFT JOIN departments d ON d.id = e.department_id WHERE e.user_id = ? LIMIT 1', [req.user.id])
   if (!e) throw fail(400, 'Your login is not linked to an employee record.')
   return e
 }
@@ -452,7 +457,7 @@ r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) =
       WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY}`, [me.id]) : []
   const usedPids = new Set(usedRows.map(r => r.project_id))
   const remaining = all.filter(p => !usedPids.has(p.id))
-  res.json({ team: me.team, team_label: TEAMS[me.team] || null, projects: remaining })
+  res.json({ department_id: me.department_id, department_label: me.department_name || null, projects: remaining })
 })
 
 const selfWork = z.object({
@@ -485,7 +490,7 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
     [me.id, ...pids]) : []
   if (existing.length) throw fail(409, 'One of these projects is already in your work for today.')
   const id = await transaction(async tx => {
-    const { insertId } = await tx.query('INSERT INTO work_allotments (team, created_by, self_allotted) VALUES (?, ?, 1)', [me.team, req.user.id])
+    const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
     await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id] })) })
     return insertId
   })
@@ -545,7 +550,7 @@ r.put('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, res
   const b = body.parse(req.body)
   const a = await assertCanChange(req, req.params.id)
   await transaction(async tx => {
-    await tx.query('UPDATE work_allotments SET team = ? WHERE id = ?', [b.team, a.id])
+    await tx.query('UPDATE work_allotments SET department_id = ? WHERE id = ?', [b.department_id, a.id])
     await save(tx, a.id, b)
   })
   res.json({ ok: true })

@@ -15,6 +15,7 @@ import badgeRoutes from './routes/badges.js'
 import siteRuleRoutes from './routes/siteRules.js'
 import officeNetworkRoutes from './routes/officeNetworks.js'
 import roleRoutes from './routes/roles.js'
+import departmentRoutes from './routes/departments.js'
 import employeeRoutes from './routes/employees.js'
 import projectRoutes from './routes/projectMaster.js'
 import configRoutes from './routes/config.js'
@@ -54,6 +55,7 @@ app.use('/api', requireAppHeader)
 // Login/logout is owned by a colleague; masters require a signed-in session.
 app.use('/api/auth/fingerprint', webauthnRoutes)
 app.use('/api/auth', authRoutes)
+app.use('/api/departments', requireAuth, departmentRoutes)
 app.use('/api/roles', requireAuth, roleRoutes)
 app.use('/api/permissions', requireAuth, permissionRoutes)
 app.use('/api/employees', requireAuth, employeeRoutes)

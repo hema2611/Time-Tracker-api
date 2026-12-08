@@ -5,6 +5,7 @@ import { query } from '../db.js'
 // Add a row here when a new screen is built (and give it a menu item with the same key on the web side).
 export const MODULES = [
   { group: 'Masters', key: 'employees', label: 'Employees' },
+  { group: 'Masters', key: 'departments', label: 'Departments' },
   { group: 'Masters', key: 'roles', label: 'Roles' },
   { group: 'Masters', key: 'projects', label: 'Projects' },
   { group: 'Masters', key: 'project_repository', label: 'Project Repository' },
