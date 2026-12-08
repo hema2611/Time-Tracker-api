@@ -28,6 +28,7 @@ import reimbursementRoutes from './routes/reimbursements.js'
 import workAllotmentRoutes from './routes/workAllotments.js'
 import ticketRoutes from './routes/tickets.js'
 import { closeStaleTimers, closeStaleTimersSoon } from './closeStaleTimers.js'
+import { sendCelebrations } from './celebrations.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -46,6 +47,13 @@ app.get('/api/internal/close-stale-timers', async (req, res) => {
   const secret = process.env.CRON_SECRET
   if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
   try { await closeStaleTimers(); res.json({ ok: true }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
+})
+
+// Daily birthday / work-anniversary greetings (Vercel Cron at 9 AM IST; same secret as above).
+app.get('/api/internal/celebrations', async (req, res) => {
+  const secret = process.env.CRON_SECRET
+  if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
+  try { res.json({ ok: true, ...(await sendCelebrations()) }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
 })
 
 // Uploaded employee photos (read-only, same origin through the dev proxy).
@@ -100,6 +108,9 @@ if (!process.env.VERCEL) {
     import('./speech.js').then(m => m.warmUp())
     closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
   // Also run every 5 minutes so timers on switched-off PCs / left overnight are closed without a server restart.
+  // Greetings: checked hourly; each one goes out once, from 9 AM office time.
+  const greet = () => sendCelebrations().catch(e => console.error('celebrations error:', e))
+  greet(); setInterval(greet, 60 * 60 * 1000)
   setInterval(() => closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)), 5 * 60 * 1000)
   })
   // Live push to the desktop agents (instant sign-out when an admin logs a computer out).

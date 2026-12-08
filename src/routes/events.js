@@ -5,6 +5,7 @@ import { requirePerm } from '../middleware/permissions.js'
 import { z } from 'zod'
 import { assertNotPast } from '../officeTime.js'
 import { query, transaction } from '../db.js'
+import { mailParticipants, postToChat, chatEnabled } from '../eventNotify.js'
 
 const r = Router()
 // Reading: anyone who can view Events or the Holiday Calendar (events show on the calendar too).
@@ -24,6 +25,7 @@ const schema = z.object({
   end_time: timeStr,
   location: z.preprocess(d, z.string().trim().max(160).nullable()),
   description: z.preprocess(d, z.string().trim().max(2000).nullable()),
+  game_link: z.preprocess(d, z.string().trim().max(500).url('Enter a full link starting with https://').refine(u => /^https?:\/\//i.test(u), 'Enter a full link starting with https://').nullable()),
   status: z.enum(['upcoming', 'ongoing', 'completed']).default('upcoming'),
   employee_ids: z.array(z.coerce.number().int().positive()).default([]),
 }).refine(v => !v.start_time || !v.end_time || v.end_time > v.start_time, { message: 'End time must be after start time.', path: ['end_time'] })
@@ -33,7 +35,7 @@ const normTime = t => (t ? t.slice(0, 5) : null)
 r.get('/', async (req, res) => {
   const rows = await query(
     `SELECT e.id, e.title, e.event_type_id, c.label AS event_type, e.event_date,
-            e.start_time, e.end_time, e.location, e.description, e.status,
+            e.start_time, e.end_time, e.location, e.description, e.game_link, e.status,
             GROUP_CONCAT(ea.employee_id) AS emp_ids
        FROM events e
        LEFT JOIN config_options c ON c.id = e.event_type_id
@@ -58,6 +60,22 @@ async function saveAttendees(db, eventId, ids) {
   }
 }
 
+// The game link belongs to Fun Friday events only.
+async function cleanLink(b) {
+  const [t] = await query('SELECT label FROM config_options WHERE id = ?', [b.event_type_id])
+  if (t?.label !== 'Fun Friday') b.game_link = null
+  return t?.label || null
+}
+
+// Invites the given participants by email and (new events only) posts the summary in Google Chat.
+async function notify(id, type, b, newIds, { chat }) {
+  const all = b.employee_ids.length ? await query(`SELECT id, name, email FROM employees WHERE id IN (${b.employee_ids.map(() => '?').join(',')})`, b.employee_ids) : []
+  const ev = { ...b, id, event_type: type, participantCount: all.length }
+  const mailed = await mailParticipants(ev, all.filter(p => newIds.includes(p.id)))
+  const posted = chat ? await postToChat(ev, all) : false
+  return { mailed, invited: newIds.length, chat: posted, chatEnabled: chatEnabled() }
+}
+
 // Past events are read-only.
 async function assertEditable(id) {
   const [x] = await query('SELECT event_date FROM events WHERE id = ?', [id])
@@ -67,33 +85,39 @@ async function assertEditable(id) {
 r.post('/', async (req, res) => {
   const b = schema.parse(req.body)
   assertNotPast(b.event_date, 'Events')
+  const type = await cleanLink(b)
   const id = await transaction(async db => {
     const { insertId } = await db.query(
-      `INSERT INTO events (title, event_type_id, event_date, start_time, end_time, location, description, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [b.title, b.event_type_id, b.event_date, b.start_time, b.end_time, b.location, b.description, b.status],
+      `INSERT INTO events (title, event_type_id, event_date, start_time, end_time, location, description, game_link, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [b.title, b.event_type_id, b.event_date, b.start_time, b.end_time, b.location, b.description, b.game_link, b.status],
     )
     await saveAttendees(db, insertId, b.employee_ids)
     return insertId
   })
-  res.status(201).json({ id })
+  const ids = [...new Set(b.employee_ids)]
+  res.status(201).json({ id, ...(await notify(id, type, b, ids, { chat: true })) })
 })
 
 r.put('/:id', async (req, res) => {
   const b = schema.parse(req.body)
   await assertEditable(req.params.id)
   assertNotPast(b.event_date, 'Events')
+  const type = await cleanLink(b)
+  const before = (await query('SELECT employee_id FROM event_attendees WHERE event_id = ?', [req.params.id])).map(x => x.employee_id)
   const ok = await transaction(async db => {
     const { affectedRows } = await db.query(
-      `UPDATE events SET title = ?, event_type_id = ?, event_date = ?, start_time = ?, end_time = ?, location = ?, description = ?, status = ? WHERE id = ?`,
-      [b.title, b.event_type_id, b.event_date, b.start_time, b.end_time, b.location, b.description, b.status, req.params.id],
+      `UPDATE events SET title = ?, event_type_id = ?, event_date = ?, start_time = ?, end_time = ?, location = ?, description = ?, game_link = ?, status = ? WHERE id = ?`,
+      [b.title, b.event_type_id, b.event_date, b.start_time, b.end_time, b.location, b.description, b.game_link, b.status, req.params.id],
     )
     if (!affectedRows) return false
     await saveAttendees(db, req.params.id, b.employee_ids)
     return true
   })
   if (!ok) return res.status(404).json({ error: 'Event not found.' })
-  res.json({ ok: true })
+  // Only people newly added to the event get the invitation.
+  const added = [...new Set(b.employee_ids)].filter(x => !before.includes(x))
+  res.json({ ok: true, ...(await notify(Number(req.params.id), type, b, added, { chat: false })) })
 })
 
 r.delete('/:id', async (req, res) => {

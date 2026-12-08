@@ -2,5 +2,5 @@
   "version": 2,
   "builds": [{ "src": "src/server.js", "use": "@vercel/node" }],
   "routes": [{ "src": "/(.*)", "dest": "src/server.js" }],
-  "crons": [{ "path": "/api/internal/close-stale-timers", "schedule": "0 2 * * *" }]
+  "crons": [{ "path": "/api/internal/close-stale-timers", "schedule": "0 2 * * *" }, { "path": "/api/internal/celebrations", "schedule": "30 3 * * *" }]
 }
