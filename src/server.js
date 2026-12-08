@@ -27,7 +27,7 @@ import projectRepoRoutes from './routes/projectRepositories.js'
 import reimbursementRoutes from './routes/reimbursements.js'
 import workAllotmentRoutes from './routes/workAllotments.js'
 import ticketRoutes from './routes/tickets.js'
-import { closeStaleTimers } from './closeStaleTimers.js'
+import { closeStaleTimers, closeStaleTimersSoon } from './closeStaleTimers.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -35,6 +35,7 @@ app.use(helmet())
 app.use(express.json({ limit: '1mb' }))
 app.use(cookieParser())
 // The desktop agent uses a device token, not the browser cookie, so it is mounted before the CSRF header check.
+app.use('/api', closeStaleTimersSoon) // no timer keeps running past midnight or on a switched-off PC
 app.use('/api/agent', agentRoutes)
 
 app.get('/api/health', (req, res) => res.json({ ok: true }))
@@ -98,8 +99,8 @@ if (!process.env.VERCEL) {
     console.log(`imaginet-tracker-api listening on ${config.port} (${config.env})`)
     import('./speech.js').then(m => m.warmUp())
     closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
-  // Also run every hour so timers left overnight are closed without a server restart.
-  setInterval(() => closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)), 60 * 60 * 1000)
+  // Also run every 5 minutes so timers on switched-off PCs / left overnight are closed without a server restart.
+  setInterval(() => closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)), 5 * 60 * 1000)
   })
   // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
   import('./agentSockets.js').then(m => m.attach(server))

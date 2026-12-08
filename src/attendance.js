@@ -223,25 +223,68 @@ function agentDetails(events, day) {
   }
 }
 
-// How a person's day splits across projects, from the project + ticket timers (allot_time_logs / ticket_time_logs).
-// This is the "working on what" view that sits beside the presence-based working hours. [{ name, minutes }] desc.
-export async function projectSplit(userId, date) {
+// What the worked time was spent on, from the ticket and task timers — counted ONLY inside the day's
+// worked time (at desk + away work), so ticket + task + no-project always adds up to the worked hours:
+// a timer left running through lunch, idle or a switched-off PC adds nothing. Tickets win if two overlap.
+// Returns { workMinutes, ticketMinutes, taskMinutes, noProjectMinutes, tickets: [...], tasks: [...], projects: [...] }.
+export async function workSplit(userId, date, day) {
   const [start, end] = dayBounds(date)
   const fmt = ms => new Date(ms).toISOString().slice(0, 19).replace('T', ' ')
-  const s = fmt(start), e = fmt(end)
-  const SEC = 'SUM(CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END)'
-  const [proj, tix] = await Promise.all([
-    query(`SELECT p.id, p.name, ${SEC} AS secs FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
-            WHERE l.user_id = ? AND l.started_at >= ? AND l.started_at < ? GROUP BY p.id, p.name`, [userId, s, e]),
-    query(`SELECT p.id, p.name, ${SEC} AS secs FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id JOIN project_master p ON p.id = t.project_id
-            WHERE l.user_id = ? AND l.started_at >= ? AND l.started_at < ? GROUP BY p.id, p.name`, [userId, s, e]),
+  const P = v => Date.parse(String(v).replace(' ', 'T') + 'Z')
+  const now = Date.now()
+  const [tix, tasks] = await Promise.all([
+    query(`SELECT l.started_at, l.ended_at, t.id, t.ticket_no, t.title, p.id AS pid, p.name AS pname
+             FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id LEFT JOIN project_master p ON p.id = t.project_id
+            WHERE l.user_id = ? AND l.source = 'timer' AND l.started_at < ? AND (l.ended_at IS NULL OR l.ended_at > ?)`, [userId, fmt(end), fmt(start)]),
+    query(`SELECT l.started_at, l.ended_at, l.allotment_id, l.project_id AS pid, l.work_id, p.name AS pname, i.works
+             FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
+             LEFT JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+            WHERE l.user_id = ? AND l.started_at < ? AND (l.ended_at IS NULL OR l.ended_at > ?)`, [userId, fmt(end), fmt(start)]),
   ])
-  const by = new Map()
-  for (const r of [...proj, ...tix]) {
-    const prev = by.get(r.id) || { name: r.name, minutes: 0 }
-    by.set(r.id, { name: r.name, minutes: prev.minutes + Math.round(Number(r.secs) / 60) })
+  // Worked stretches of the day (at desk + away work), as [from, to] in ms.
+  const work = (day.pieces || []).filter(p => p.kind === 'work' || p.kind === 'away_work').map(p => [Date.parse(p.start), Date.parse(p.end)])
+  const clip = (a, b, list) => { const out = []; for (const [x, y] of list) { const f = Math.max(a, x), t = Math.min(b, y); if (t > f) out.push([f, t]) } return out }
+  const minus = (parts, used) => { // parts minus the stretches already given to another timer
+    let res = parts
+    for (const [x, y] of used) res = res.flatMap(([f, t]) => (y <= f || x >= t) ? [[f, t]] : [...(x > f ? [[f, x]] : []), ...(y < t ? [[y, t]] : [])])
+    return res
   }
-  return [...by.values()].filter(x => x.minutes > 0).sort((a, b) => b.minutes - a.minutes)
+  const len = list => list.reduce((s, [f, t]) => s + (t - f), 0)
+  const used = []
+  const group = (rows, key, label) => {
+    const by = new Map()
+    for (const r of rows) {
+      const a = Math.max(P(r.started_at), start), b = Math.min(r.ended_at ? P(r.ended_at) : now, end)
+      const parts = minus(clip(a, b, work), used)
+      used.push(...parts)
+      const k = key(r), g = by.get(k) || { ...label(r), ms: 0 }
+      g.ms += len(parts); by.set(k, g)
+    }
+    return [...by.values()]
+  }
+  const taskName = r => {
+    try { const w = (typeof r.works === 'string' ? JSON.parse(r.works) : r.works || []).find(x => x && x.id === r.work_id); return w?.text || null } catch { return null }
+  }
+  const T = group(tix, r => r.id, r => ({ label: `${r.ticket_no} · ${r.title}`, project: r.pname || null, pid: r.pid }))
+  const K = group(tasks, r => `${r.allotment_id}:${r.pid}:${r.work_id || ''}`, r => ({ label: taskName(r) || `${r.pname} (project work)`, project: r.pname, pid: r.pid }))
+  const toMin = ms => Math.round(ms / 60000)
+  const out = list => list.map(({ ms, ...x }) => ({ ...x, minutes: toMin(ms) })).filter(x => x.minutes > 0).sort((a, b) => b.minutes - a.minutes)
+  const tickets = out(T), taskList = out(K)
+  const ticketMinutes = toMin(T.reduce((s, x) => s + x.ms, 0)), taskMinutes = toMin(K.reduce((s, x) => s + x.ms, 0))
+  const workMinutes = day.workMinutes || 0
+  const byProject = new Map()
+  for (const x of [...T, ...K]) if (x.pid) { const g = byProject.get(x.pid) || { name: x.project, ms: 0 }; g.ms += x.ms; byProject.set(x.pid, g) }
+  return {
+    workMinutes, ticketMinutes, taskMinutes,
+    noProjectMinutes: Math.max(0, workMinutes - ticketMinutes - taskMinutes),
+    tickets, tasks: taskList,
+    projects: [...byProject.values()].map(g => ({ name: g.name, minutes: toMin(g.ms) })).filter(x => x.minutes > 0).sort((a, b) => b.minutes - a.minutes),
+  }
+}
+
+// Kept for callers that only want the per-project list; same numbers as workSplit.
+export async function projectSplit(userId, date, day = null) {
+  return (await workSplit(userId, date, day || await dayFor(userId, date))).projects
 }
 
 // ---- Check-in / check-out location (only what was available: network, Wi-Fi name, exact place) ----
@@ -254,7 +297,10 @@ const normIp = ip => String(ip || '').replace(/^::ffff:/, '')
 export function placeOf(ip, wifi, offices) {
   const o = offices.find(n => (n.kind === 'ip' && normIp(ip) === n.value) || (n.kind === 'wifi' && wifi && wifi.toLowerCase() === n.value.toLowerCase()))
   if (o) return { place: 'Office', label: o.label }
-  return { place: offices.length ? 'Remote' : null, label: null } // without an office list there is nothing to compare with
+  // "Remote" only when there was something to compare: a Wi-Fi name, or office internet addresses to match the IP against.
+  // With only an IP and an office list of Wi-Fi names, the place is not known yet (not "Remote").
+  const comparable = offices.some(n => n.kind === 'ip') || (wifi && offices.some(n => n.kind === 'wifi'))
+  return { place: comparable ? 'Remote' : null, label: null }
 }
 export function locationOf(events, day, offices) {
   if (!day.firstIn) return null
