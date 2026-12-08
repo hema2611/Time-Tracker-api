@@ -254,7 +254,10 @@ const normIp = ip => String(ip || '').replace(/^::ffff:/, '')
 export function placeOf(ip, wifi, offices) {
   const o = offices.find(n => (n.kind === 'ip' && normIp(ip) === n.value) || (n.kind === 'wifi' && wifi && wifi.toLowerCase() === n.value.toLowerCase()))
   if (o) return { place: 'Office', label: o.label }
-  return { place: offices.length ? 'Remote' : null, label: null } // without an office list there is nothing to compare with
+  // "Remote" only when there was something to compare: a Wi-Fi name, or office internet addresses to match the IP against.
+  // With only an IP and an office list of Wi-Fi names, the place is not known yet (not "Remote").
+  const comparable = offices.some(n => n.kind === 'ip') || (wifi && offices.some(n => n.kind === 'wifi'))
+  return { place: comparable ? 'Remote' : null, label: null }
 }
 export function locationOf(events, day, offices) {
   if (!day.firstIn) return null
