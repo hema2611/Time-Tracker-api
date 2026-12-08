@@ -1,13 +1,14 @@
 // Small counts for the phone app's bottom tabs (red number on Leave / Tasks).
-//   leave: requests waiting for a decision (admins only: they approve; others see their own pending ones)
+//   leave: requests waiting for a decision (admins and leave managers: others' pending; everyone else: their own pending)
 //   tasks: tickets assigned to me that are still open or in progress
 import { Router } from 'express'
 import { query } from '../db.js'
+import { permissionsFor } from '../middleware/permissions.js'
 
 const r = Router()
 
 r.get('/', async (req, res) => {
-  const admin = req.user.role === 'admin'
+  const admin = req.user.role === 'admin' || !!(await permissionsFor(req.user)).modules?.leave?.edit
   const [[leave], [tasks]] = await Promise.all([
     admin
       ? query("SELECT COUNT(*) AS n FROM leave_requests WHERE status = 'pending' AND user_id <> ?", [req.user.id])

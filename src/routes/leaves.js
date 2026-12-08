@@ -110,7 +110,7 @@ async function assertNoOverlap(db, userId, from, to, start, end) {
 const db = { query }
 
 // ---------- Leave types (configuration) ----------
-// Everyone can read the active types; edit access (or admin) manages them.
+// Everyone can read the active types; Leave Types edit access (or admin) manages them.
 r.get('/types', requirePerm('leave', 'view'), async (req, res) => {
   const types = await leaveTypes(db, req.query.all === '1')
   res.json({ types, total: totalQuota(types) })
@@ -121,19 +121,19 @@ const typeBody = z.object({
   status: z.enum(['active', 'inactive']).default('active'),
 })
 const dupName = e => { if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'A leave type with that name already exists.'); throw e }
-r.post('/types', requirePerm('leave', 'edit'), async (req, res) => {
+r.post('/types', requirePerm('leave_types', 'edit'), async (req, res) => {
   const b = typeBody.parse(req.body)
   const { insertId } = await query('INSERT INTO leave_types (name, days_per_year, status) VALUES (?, ?, ?)', [b.name, b.days_per_year, b.status]).catch(dupName)
   res.status(201).json({ id: insertId })
 })
-r.put('/types/:id', requirePerm('leave', 'edit'), async (req, res) => {
+r.put('/types/:id', requirePerm('leave_types', 'edit'), async (req, res) => {
   const b = typeBody.parse(req.body)
   const { affectedRows } = await query('UPDATE leave_types SET name = ?, days_per_year = ?, status = ? WHERE id = ?', [b.name, b.days_per_year, b.status, req.params.id]).catch(dupName)
   if (!affectedRows) throw fail(404, 'Leave type not found.')
   res.json({ ok: true })
 })
 // A type already used in a request can only be made inactive, not deleted.
-r.delete('/types/:id', requirePerm('leave', 'edit'), async (req, res) => {
+r.delete('/types/:id', requirePerm('leave_types', 'edit'), async (req, res) => {
   const [used] = await query('SELECT COUNT(*) AS n FROM leave_requests WHERE leave_type_id = ?', [req.params.id])
   if (Number(used.n)) throw fail(409, 'This leave type is already used in leave requests. Make it inactive instead.')
   const { affectedRows } = await query('DELETE FROM leave_types WHERE id = ?', [req.params.id])
@@ -170,10 +170,12 @@ r.post('/preview', requirePerm('leave', 'create'), async (req, res) => {
 })
 
 // List. scope=mine (default) or scope=team (needs edit). Optional year / type / status filters.
-// Only admins see other people's data (owner's rule, 2026-12-01).
+// Managers = admins, plus anyone whose role or special access has Leave "edit" (set on Manage Roles).
+// req.perms is filled by requirePerm before these handlers run.
 const isAdmin = req => req.user?.role === 'admin'
+const isManager = req => isAdmin(req) || !!req.perms?.modules?.leave?.edit
 r.get('/', requirePerm('leave', 'view'), async (req, res) => {
-  const team = req.query.scope === 'team' && isAdmin(req)
+  const team = req.query.scope === 'team' && isManager(req)
   const year = Number(req.query.year) || new Date().getFullYear()
   const where = ['YEAR(l.from_date) = ?']
   const params = [year]
@@ -270,7 +272,7 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
 r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
   const note = z.object({ note: z.string().trim().max(255).optional() }).parse(req.body || {}).note || null
   const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
-  const editor = isAdmin(req)
+  const editor = isManager(req)
   const own = x && x.user_id === req.user.id
   if (!x || (!own && !editor)) return res.status(404).json({ error: 'Request not found.' })
   if (own && req.user.role !== 'admin') {
@@ -286,7 +288,6 @@ r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
 
 // Approve or reject (needs edit). Nobody decides their own request except an admin.
 r.post('/:id/decision', requirePerm('leave', 'edit'), async (req, res) => {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Only an admin can approve or decline requests.' })
   const b = z.object({ status: z.enum(['approved', 'rejected']), note: z.string().trim().max(255).optional() }).parse(req.body)
   const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
   if (!x) return res.status(404).json({ error: 'Request not found.' })
