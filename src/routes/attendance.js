@@ -269,7 +269,7 @@ r.get('/team', async (req, res) => {
     const d = days[i]
     return { id: p.id, name: p.name, role: p.role, hasAgent: p.devices > 0,
       status: date === today() ? d.status : null, firstIn: d.firstIn, lastOut: d.lastOut, stillWorking: d.stillWorking,
-      workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes, awayWorkMinutes: d.awayWorkMinutes, awayWork: d.awayWork,
+      workMinutes: d.workMinutes,
       idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, offlineMinutes: d.offlineMinutes, flags: d.flags,
       unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location, manual: d.manual, official: d.official,
       claudeMinutes: d.claudeMinutes, officeDayMinutes: d.officeDayMinutes, extension: d.extension }
@@ -294,7 +294,7 @@ r.get('/month', async (req, res) => {
 
   const off = config.attendance.tzOffsetMinutes * 60 * 1000
   const clock = s => s ? clock12(Date.parse(s)) : '' // 12-hour, office time
-  const rows = [], totals = [], away = [], unprod = [], items = []
+  const rows = [], totals = [], unprod = [], items = []
   for (const p of people) {
     const days = await monthFor(p.id, month)
     for (const d of days) {
@@ -303,7 +303,7 @@ r.get('/month', async (req, res) => {
         for (const x of list) items.push({ name: p.name, date: d.date, kind, item: x.label, project: x.project || '', minutes: x.minutes })
       rows.push({ userId: p.id, name: p.name, date: d.date, login: clock(d.official.start), logout: clock(d.official.end),
         loginBy: d.official.startBy || '', logoutBy: d.official.endBy || '', pcStart: clock(d.firstIn), pcEnd: clock(d.lastOut),
-        workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes, awayWorkMinutes: d.awayWorkMinutes, awayWork: d.awayWork,
+        workMinutes: d.workMinutes,
         idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, offlineMinutes: d.offlineMinutes, checks: d.flagCount,
         unproductiveMinutes: d.unproductiveMinutes, unproductive: d.unproductive, location: d.location,
         inPlace: placeText(d.location?.in), outPlace: placeText(d.location?.out), inMap: mapLink(d.location?.in), outMap: mapLink(d.location?.out),
@@ -311,11 +311,10 @@ r.get('/month', async (req, res) => {
         phoneInPlace: placeText(d.manual?.in), phoneInMap: mapLink(d.manual?.in),
         ticketMinutes: d.split.ticketMinutes, taskMinutes: d.split.taskMinutes, noProjectMinutes: d.split.noProjectMinutes })
       for (const u of d.unproductive) unprod.push({ name: p.name, date: d.date, label: u.label, minutes: u.minutes, during: u.duringWorkMinutes, how: u.how.join(', ') })
-      for (const a of d.awayWork) away.push({ name: p.name, date: d.date, reason: a.reason, minutes: a.minutes })
     }
     const sum = k => days.reduce((s, d) => s + d[k], 0)
     totals.push({ userId: p.id, name: p.name, role: p.role, daysWorked: days.filter(d => d.workMinutes > 0).length,
-      workMinutes: sum('workMinutes'), deskWorkMinutes: sum('deskWorkMinutes'), awayWorkMinutes: sum('awayWorkMinutes'),
+      workMinutes: sum('workMinutes'),
       idleMinutes: sum('idleMinutes'), breakMinutes: sum('breakMinutes'), offlineMinutes: sum('offlineMinutes'), unproductiveMinutes: sum('unproductiveMinutes'),
       avgWorkMinutes: days.length ? Math.round(sum('workMinutes') / days.length) : 0,
       ticketMinutes: days.reduce((s, d) => s + d.split.ticketMinutes, 0), taskMinutes: days.reduce((s, d) => s + d.split.taskMinutes, 0),
@@ -336,20 +335,17 @@ r.get('/month', async (req, res) => {
     data.forEach(d => ws.addRow(d))
   }
   sheet('Summary', [['Name', 'name', 24], ['Role', 'role', 14], ['Days worked', 'daysWorked', 13], ['Working hours (total)', 'work', 20], ['Ticket hours', 'tix', 13], ['Task hours', 'tsk', 12], ['No project hours', 'nop', 17],
-    ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16], ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], /* ['Unproductive hours', 'unp', 18], */ ['Avg hours / day', 'avg', 16]],
-  totals.map(t => ({ ...t, ...splitH(t), work: hours(t.workMinutes), desk: hours(t.deskWorkMinutes), awayw: hours(t.awayWorkMinutes),
+    ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], /* ['Unproductive hours', 'unp', 18], */ ['Avg hours / day', 'avg', 16]],
+  totals.map(t => ({ ...t, ...splitH(t), work: hours(t.workMinutes),
     idle: hours(t.idleMinutes), brk: hours(t.breakMinutes), off: hours(t.offlineMinutes), unp: hours(t.unproductiveMinutes), avg: hours(t.avgWorkMinutes) })))
   sheet('Daily', [['Name', 'name', 24], ['Date', 'date', 12], ['Start', 'login', 9], ['Start from', 'loginBy', 11], ['End', 'logout', 9], ['End from', 'logoutBy', 10], ['Phone check-in', 'phoneIn', 15], ['PC start', 'pcStart', 10], ['PC last activity', 'pcEnd', 16], ['Phone check-out', 'phoneOut', 16], ['Checked in, not at desk (min)', 'notAtDesk', 27],
-    ['Working hours (total)', 'work', 20], ['Ticket hours', 'tix', 13], ['Task hours', 'tsk', 12], ['No project hours', 'nop', 17], ['At desk hours', 'desk', 14], ['Away work hours', 'awayw', 16],
+    ['Working hours (total)', 'work', 20], ['Ticket hours', 'tix', 13], ['Task hours', 'tsk', 12], ['No project hours', 'nop', 17],
     ['Idle hours', 'idle', 12], ['Break hours', 'brk', 13], ['Offline hours', 'off', 14], /* ['Unproductive hours', 'unp', 18], */ ['Check-in place', 'inPlace', 26], ['Check-in map', 'inMap', 18], ['Check-out place', 'outPlace', 26], ['Check-out map', 'outMap', 18], ['Phone check-in place', 'phoneInPlace', 26], ['Phone check-in map', 'phoneInMap', 20], ['Checks to review', 'checks', 16]],
-  rows.map(d => ({ ...d, ...splitH(d), work: hours(d.workMinutes), desk: hours(d.deskWorkMinutes), awayw: hours(d.awayWorkMinutes),
+  rows.map(d => ({ ...d, ...splitH(d), work: hours(d.workMinutes),
     idle: hours(d.idleMinutes), brk: hours(d.breakMinutes), off: hours(d.offlineMinutes), unp: hours(d.unproductiveMinutes) })))
   // One row per ticket / task per day: what the ticket and task hours were spent on.
   sheet('Tickets & tasks', [['Name', 'name', 24], ['Date', 'date', 12], ['Type', 'kind', 9], ['Ticket / task', 'item', 48], ['Project', 'project', 24], ['Hours', 'h', 9]],
     items.map(x => ({ ...x, h: hours(x.minutes) })))
-  // One row per away-work reason per day (Meeting, Client call, ...), so it can be filtered and summed.
-  sheet('Away work', [['Name', 'name', 24], ['Date', 'date', 12], ['Reason', 'reason', 26], ['Hours', 'h', 9]],
-    away.map(a => ({ ...a, h: hours(a.minutes) })))
   // One row per unproductive site/app per day; 'During work' = minutes while counted as work (e.g. Claude running).
   // Unproductive sheet: hidden for now (commented out, not deleted).
   // sheet('Unproductive', [['Name', 'name', 24], ['Date', 'date', 12], ['Site / app', 'label', 22], ['Minutes', 'minutes', 10],

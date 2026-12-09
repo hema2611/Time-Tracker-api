@@ -101,12 +101,6 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
 
   const work = merged.filter(p => p.kind === 'work')
   const sum = kind => Math.round(merged.filter(p => p.kind === kind).reduce((s, p) => s + p.end - p.start, 0) / MIN)
-  // Work away from the desk (the person answered Meeting, Client call, Training, Work away): counted as work,
-  // but always shown apart from time at the desk.
-  const awayPieces = work.filter(p => p.reason)
-  const awayBy = {}
-  for (const p of awayPieces) awayBy[p.reason] = (awayBy[p.reason] || 0) + (p.end - p.start) / MIN
-  const awayWorkMinutes = Math.round(Object.values(awayBy).reduce((s, m) => s + m, 0))
   const nowState = !live ? 'offline' : state === 'work' ? 'working' : state === 'break' ? (reason === AWAY.idle_start ? 'idle' : 'on_break') : 'offline'
 
   // Unproductive sites/apps (YouTube, games, ...): one report per thing per minute from the agent.
@@ -135,14 +129,10 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
     stillWorking: live && state === 'work',
     status: nowState,
     workMinutes: sum('work'),
-    deskWorkMinutes: Math.max(0, sum('work') - awayWorkMinutes),
-    awayWorkMinutes,
-    awayWork: Object.entries(awayBy).map(([reason, m]) => ({ reason, minutes: Math.round(m) })),
     idleMinutes: sum('idle'),
     breakMinutes: sum('break'),
     offlineMinutes: sum('offline'),
-    // kind 'away_work' = work away from the desk (answered reason), so it is drawn and listed on its own.
-    pieces: merged.map(p => ({ kind: p.kind === 'work' && p.reason ? 'away_work' : p.kind, start: iso(p.start), end: iso(p.end), reason: p.reason || undefined })),
+    pieces: merged.map(p => ({ kind: p.kind, start: iso(p.start), end: iso(p.end), reason: p.reason || undefined })),
   }
 }
 
@@ -229,7 +219,7 @@ function agentDetails(events, day) {
 }
 
 // What the worked time was spent on, from the ticket and task timers — counted ONLY inside the day's
-// worked time (at desk + away work), so ticket + task + no-project always adds up to the worked hours:
+// worked time (PC work + answered meetings), so ticket + task + no-project always adds up to the worked hours:
 // a timer left running through lunch, idle or a switched-off PC adds nothing. Tickets win if two overlap.
 // Returns { workMinutes, ticketMinutes, taskMinutes, noProjectMinutes, tickets: [...], tasks: [...], projects: [...] }.
 export async function workSplit(userId, date, day) {
@@ -246,8 +236,8 @@ export async function workSplit(userId, date, day) {
              LEFT JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
             WHERE l.user_id = ? AND l.started_at < ? AND (l.ended_at IS NULL OR l.ended_at > ?)`, [userId, fmt(end), fmt(start)]),
   ])
-  // Worked stretches of the day (at desk + away work), as [from, to] in ms.
-  const work = (day.pieces || []).filter(p => p.kind === 'work' || p.kind === 'away_work').map(p => [Date.parse(p.start), Date.parse(p.end)])
+  // Worked stretches of the day (PC work + answered meetings), as [from, to] in ms.
+  const work = (day.pieces || []).filter(p => p.kind === 'work').map(p => [Date.parse(p.start), Date.parse(p.end)])
   const clip = (a, b, list) => { const out = []; for (const [x, y] of list) { const f = Math.max(a, x), t = Math.min(b, y); if (t > f) out.push([f, t]) } return out }
   const minus = (parts, used) => { // parts minus the stretches already given to another timer
     let res = parts
@@ -355,12 +345,6 @@ export function patternFlags(events, day) {
   const both = Object.values(byMinute).filter(s => s.size > 1).length
   if (both >= 5) flags.push({ code: 'two_pcs', text: `Two computers were in use for this person at the same time (${both} min).` })
 
-  // Much of the day answered as Meeting / Client call / Work away: worth checking against calendars.
-  if (day.awayWorkMinutes >= 120 || (day.workMinutes >= 120 && day.awayWorkMinutes / day.workMinutes >= 0.4)) {
-    const by = (day.awayWork || []).map(a => `${a.reason} ${a.minutes}m`).join(', ')
-    flags.push({ code: 'away_heavy', text: `A lot of the day was marked as work away from the desk: ${day.awayWorkMinutes} min (${by}).` })
-  }
-
   // Unproductive sites/apps over the daily limit.
   // Turned off for now (commented out, not deleted).
   // if (day.unproductiveMinutes >= unproductiveLimitMinutes) {
@@ -434,7 +418,7 @@ async function dayFlags(userId, events, day, start, end) {
   // Not tracked: stretches in office hours with no word from the agent, and why it stopped (if it said).
   // A silent stretch the person explained afterwards (lunch, meeting… from the break question) is not "not tracked":
   // only the unexplained parts are kept, and only if still longer than the silence limit.
-  const explained = (day.pieces || []).filter(p => p.kind === 'break' || p.kind === 'away_work').map(p => [Date.parse(p.start), Date.parse(p.end)])
+  const explained = (day.pieces || []).filter(p => p.kind === 'break' || (p.kind === 'work' && p.reason)).map(p => [Date.parse(p.start), Date.parse(p.end)])
   const gaps = untrackedGaps(events, start, Math.min(now, end)).flatMap(g => {
     let parts = [[g.from, g.to]]
     for (const [a, b] of explained) parts = parts.flatMap(([x, y]) => b <= x || a >= y ? [[x, y]] : [[x, Math.min(a, y)], [Math.max(b, x), y]])

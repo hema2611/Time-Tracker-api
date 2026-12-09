@@ -164,8 +164,8 @@ r.get('/rules', requireDevice, async (req, res) => {
 // The person's own day so far, for the agent window (timer ring, day strip, status).
 r.get('/today', requireDevice, async (req, res) => {
   const d = await dayFor(req.device.user_id, today())
-  res.json({ status: d.status, firstIn: d.firstIn, place: d.location?.in?.label || d.location?.in?.place || null, workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes,
-    awayWorkMinutes: d.awayWorkMinutes, idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces,
+  res.json({ status: d.status, firstIn: d.firstIn, place: d.location?.in?.label || d.location?.in?.place || null, workMinutes: d.workMinutes, 
+    idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces,
     officeDayMinutes: d.officeDayMinutes, remainingMinutes: d.remainingMinutes, projects: await projectSplit(req.device.user_id, today(), d),
     checkin: await checkState(req.device.user_id), // { in, out }: out set while checked out
     at: new Date().toISOString() })
