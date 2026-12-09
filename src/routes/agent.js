@@ -9,6 +9,7 @@ import { query, transaction, audit } from '../db.js'
 import { dayFor, today, projectSplit } from '../attendance.js'
 import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../allotTimer.js'
 import { manualCheck, undoCheckout, checkState } from './attendance.js'
+import { runTicketTimer } from './tickets.js'
 import config from '../config.js'
 import { toDbTime } from '../officeTime.js'
 import { publicConfig, deviceChannel, authorize } from '../realtime.js'
@@ -227,9 +228,25 @@ r.get('/active-work', requireDevice, async (req, res) => {
 // The task this person last worked on today, now paused OR stopped (from the widget, the portal, or
 // automatically) — so the widget keeps it on screen with a play button instead of going to "no project".
 // Only tasks that can still be started from the agent (today's allotment, assigned to me, not completed).
+// A paused ticket counts too; whichever was touched last is shown.
 async function lastPausedTask(uid) {
+  const [task, ticket] = await Promise.all([lastTask(uid), pausedTicket(uid)])
+  if (task && ticket) return task.at > ticket.at ? task : ticket
+  return task || ticket
+}
+async function pausedTicket(uid) {
   const [ev] = await query(
-    `SELECT e.allotment_id AS aid, e.project_id AS pid, e.work_id AS wid, i.works, p.name AS project
+    `SELECT e.ticket_id, e.action, e.at, t.ticket_no, t.title FROM ticket_time_events e JOIN tickets t ON t.id = e.ticket_id
+      WHERE e.user_id = ? AND e.action <> 'manual' AND ${LOCAL('e.at')} = ${TODAY} ORDER BY e.id DESC LIMIT 1`, [uid])
+  if (!ev || ev.action !== 'pause') return null
+  const [open] = await query('SELECT 1 FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL LIMIT 1', [uid])
+  if (open) return null
+  const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM ticket_time_logs l WHERE l.user_id = ? AND l.ticket_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, ev.ticket_id])
+  return { kind: 'ticket', ticketId: ev.ticket_id, name: `${ev.ticket_no}${ev.title ? ' · ' + ev.title : ''}`, seconds: Number(ts?.seconds) || 0, state: 'paused', at: +new Date(ev.at) }
+}
+async function lastTask(uid) {
+  const [ev] = await query(
+    `SELECT e.allotment_id AS aid, e.project_id AS pid, e.work_id AS wid, e.at, i.works, p.name AS project
        FROM allot_time_events e
        JOIN work_allotment_items i ON i.allotment_id = e.allotment_id AND i.project_id = e.project_id
        JOIN project_master p ON p.id = e.project_id
@@ -242,12 +259,26 @@ async function lastPausedTask(uid) {
   const task = allot && (await myTasks(allot)).find(w => w.id === ev.wid)
   if (!task) return null
   const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, ev.aid, ev.pid, ev.wid])
-  return { aid: ev.aid, pid: ev.pid, wid: ev.wid, name: `${ev.project} · ${task.text}`, seconds: Number(ts?.seconds) || 0, state: s.state === 'paused' ? 'paused' : 'stopped' }
+  return { kind: 'task', at: +new Date(ev.at), aid: ev.aid, pid: ev.pid, wid: ev.wid, name: `${ev.project} · ${task.text}`, seconds: Number(ts?.seconds) || 0, state: s.state === 'paused' ? 'paused' : 'stopped' }
 }
 
-// Pause whatever task/project timer is running (from the widget). Tickets are paused in the portal.
+// Resume a paused ticket from the widget (same rules as the portal's ticket timer).
+r.post('/resume-ticket', requireDevice, async (req, res) => {
+  const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.body)
+  req.user = req.user || { id: req.device.user_id }
+  try { res.json(await runTicketTimer(req, id, { action: 'resume' }, { scoped: false })) }
+  catch (e) { if (!e.status) throw e; res.status(e.status).json({ error: e.message }) }
+})
+
+// Pause whatever is running (from the widget): a ticket (same as the portal's ticket pause), else task/project timers.
 r.post('/pause-work', requireDevice, async (req, res) => {
   const uid = req.device.user_id
+  req.user = req.user || { id: uid }
+  const [tix] = await query('SELECT ticket_id FROM ticket_time_logs WHERE user_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1', [uid])
+  if (tix) {
+    try { await runTicketTimer(req, tix.ticket_id, { action: 'pause' }, { scoped: false }); return res.json({ ok: true }) }
+    catch (e) { if (!e.status) throw e; return res.status(e.status).json({ error: e.message }) }
+  }
   const paused = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
     const open = await tx.query('SELECT DISTINCT allotment_id, project_id, work_id FROM allot_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])

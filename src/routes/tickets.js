@@ -768,10 +768,9 @@ r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
 })
 
 // Timer: start / pause / resume / stop. One running timer per person across all tickets.
-r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
-  noClient(req)
-  const b = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']), note: opt(1000), switch: z.boolean().optional() }).parse(req.body)
-  const t = await getTicket(req.params.id, req)
+// Start / pause / resume / stop my timer on a ticket. Shared by the web route below and the desktop agent.
+export async function runTicketTimer(req, ticketId, b, { scoped = true } = {}) {
+  const t = await getTicket(ticketId, scoped ? req : null) // the agent skips the list scope: the assignee check below is the rule
   // Only the people assigned to the ticket run its timer (stop stays allowed so nobody is left with one running).
   if (b.action !== 'stop' && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
   if (t.approval === 'pending' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This “New work” ticket is waiting for an admin’s approval before work can start.')
@@ -819,7 +818,13 @@ r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
     else await resumeAfterTicket(tx, req.user.id, t.ticket_no, b.action === 'pause' ? 'paused' : 'stopped')
     return timerState(tx, t.id, req.user.id)
   })
-  res.json(out)
+  return out
+}
+
+r.post('/:id/timer', requirePerm('tickets', 'view'), async (req, res) => {
+  noClient(req)
+  const b = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']), note: opt(1000), switch: z.boolean().optional() }).parse(req.body)
+  res.json(await runTicketTimer(req, req.params.id, b))
 })
 
 // Log time by hand (forgot to start the timer).
