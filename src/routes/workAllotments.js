@@ -190,7 +190,8 @@ r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
   const p = perms(req)
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [req.user.id])
   const myEmp = me?.id || 0
-  const mine = req.query.scope === 'mine' || !isAdmin(req)
+  // People who can allot see the allotments (all with edit, else the ones they made); others only their own work.
+  const mine = req.query.scope === 'mine' || !(isAdmin(req) || p.create || p.edit)
   const ctx = { mine, myEmp, userId: req.user.id, p }
 
   // Scope (who can see which allotments) + optional department filter — applies to today's rows and carry-over.
