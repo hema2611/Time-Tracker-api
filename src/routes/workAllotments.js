@@ -602,6 +602,26 @@ r.put('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, res
   res.json({ ok: true })
 })
 
+// Quick add: one more task on a project in today's allotment (Work Allotment list, "+ Task").
+r.post('/:id/items/:iid/works', requirePerm('work_allotment', ['create', 'edit']), async (req, res) => {
+  const b = z.object({
+    text: z.string().trim().min(1, 'Write the task.').max(500),
+    priority: z.enum(['high', 'medium', 'low']).default('medium'),
+    assignees: z.array(z.coerce.number().int().positive()).min(1, 'Pick who does this task.'),
+  }).parse(req.body)
+  const a = await assertCanChange(req, req.params.id)
+  const [item] = await query('SELECT id, works FROM work_allotment_items WHERE id = ? AND allotment_id = ?', [Number(req.params.iid), a.id])
+  if (!item) throw fail(404, 'Project not found in this allotment.')
+  const members = new Set((await query('SELECT employee_id FROM work_allotment_members WHERE item_id = ?', [item.id])).map(m => m.employee_id))
+  const assignees = [...new Set(b.assignees)].filter(e => members.has(e))
+  if (!assignees.length) throw fail(400, 'Pick someone who is on this project.')
+  const works = normalizeWorks(item.works)
+  if (works.length >= 50) throw fail(400, 'At most 50 tasks per project.')
+  const w = { id: newId(), text: b.text, priority: b.priority, assignees }
+  await query('UPDATE work_allotment_items SET works = ? WHERE id = ?', [serializeWorks([...works, w]), item.id])
+  res.status(201).json(w)
+})
+
 r.delete('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, res) => {
   const a = await assertCanChange(req, req.params.id)
   await query('DELETE FROM work_allotments WHERE id = ?', [a.id])
