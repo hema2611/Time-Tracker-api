@@ -125,7 +125,7 @@ r.post('/checkin', async (req, res) => {
   if (b.kind === 'out') { try { stopped = await stopAllTimers({ query }, req.user.id, 'Stopped automatically: checked out') } catch { /* best effort */ } }
   // Checking out also submits any saved (not yet submitted) EODs of the day.
   let eodsSubmitted = 0
-  if (b.kind === 'out') { try { eodsSubmitted = await submitSaved(req.user.id, date, { auto: true }) } catch (e) { console.error('eod auto-submit:', e.message) } }
+  if (b.kind === 'out') { try { eodsSubmitted = await submitSaved(req.user.id, date, { auto: true, reason: 'Submitted at check-out' }) } catch (e) { console.error('eod auto-submit:', e.message) } }
   res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped, eodsSubmitted })
 })
 

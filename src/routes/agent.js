@@ -12,6 +12,7 @@ import config from '../config.js'
 import { toDbTime } from '../officeTime.js'
 import { publicConfig, deviceChannel, authorize } from '../realtime.js'
 
+import { eodToday } from './eods.js'
 const r = Router()
 const db = { query }
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
@@ -177,6 +178,7 @@ r.get('/me', requireDevice, (req, res) =>
 const SECS = col => `SUM(CASE WHEN ${col}.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, ${col}.started_at, NOW()) ELSE ${col}.seconds END)`
 r.get('/active-work', requireDevice, async (req, res) => {
   const uid = req.device.user_id
+  const eod = await eodToday(uid) // { saved, submitted } today: the widget's EOD reminder
   // Today's time per project (open timers counted up to now).
   const today = await query(
     `SELECT p.name, ${SECS('l')} AS seconds, MAX(l.ended_at IS NULL) AS running
@@ -190,7 +192,7 @@ r.get('/active-work', requireDevice, async (req, res) => {
       WHERE l.user_id = ? AND l.ended_at IS NULL ORDER BY l.started_at DESC LIMIT 1`, [uid])
   if (tix) {
     const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM ticket_time_logs l WHERE l.user_id = ? AND l.ticket_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, tix.id])
-    return res.json({ working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown })
+    return res.json({ working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
   }
   const run = breakdown.find(b => b.running)
   if (run) {
@@ -202,14 +204,16 @@ r.get('/active-work', requireDevice, async (req, res) => {
     const task = lg && normalizeWorks(lg.works).find(w => w.id === lg.wid)
     if (task) {
       const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, lg.aid, lg.pid, lg.wid])
-      return res.json({ working: true, kind: 'task', name: `${run.name} · ${task.text}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown })
+      return res.json({ working: true, kind: 'task', name: `${run.name} · ${task.text}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
     }
-    return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown })
+    return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown, eod })
   }
-  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown, paused: await lastPausedTask(uid) })
+  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown, eod, paused: await lastPausedTask(uid) })
 })
 
-// The task this person paused most recently today (and has not restarted) — so the widget can offer "Resume".
+// The task this person last worked on today, now paused OR stopped (from the widget, the portal, or
+// automatically) — so the widget keeps it on screen with a play button instead of going to "no project".
+// Only tasks that can still be started from the agent (today's allotment, assigned to me, not completed).
 async function lastPausedTask(uid) {
   const [ev] = await query(
     `SELECT e.allotment_id AS aid, e.project_id AS pid, e.work_id AS wid, i.works, p.name AS project
@@ -220,10 +224,12 @@ async function lastPausedTask(uid) {
       ORDER BY e.id DESC LIMIT 1`, [uid])
   if (!ev) return null
   const s = await allotState(db, ev.aid, ev.pid, uid, ev.wid)
-  const task = normalizeWorks(ev.works).find(w => w.id === ev.wid)
-  if (s.state !== 'paused' || !task) return null
+  if (s.state === 'running') return null
+  const allot = (await myProjectsToday(uid)).find(r => r.aid === ev.aid && r.pid === ev.pid)
+  const task = allot && (await myTasks(allot)).find(w => w.id === ev.wid)
+  if (!task) return null
   const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, ev.aid, ev.pid, ev.wid])
-  return { aid: ev.aid, pid: ev.pid, wid: ev.wid, name: `${ev.project} · ${task.text}`, seconds: Number(ts?.seconds) || 0 }
+  return { aid: ev.aid, pid: ev.pid, wid: ev.wid, name: `${ev.project} · ${task.text}`, seconds: Number(ts?.seconds) || 0, state: s.state === 'paused' ? 'paused' : 'stopped' }
 }
 
 // Pause whatever task/project timer is running (from the widget). Tickets are paused in the portal.
@@ -300,8 +306,6 @@ r.post('/start-project', requireDevice, async (req, res) => {
       await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid]) // one action at a time per person
       const s = await allotState(tx, aid, pid, uid, wid)
       if (s.state === 'running') return s
-      const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [aid, pid, uid])
-      if (eod) { const e = new Error('Your EOD for this project is submitted, so it is closed for today.'); e.status = 409; throw e }
       await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
       await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, work_id, started_at) VALUES (?, ?, ?, ?, NOW())', [aid, pid, uid, wid])
       await tx.query('INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action) VALUES (?, ?, ?, ?, ?)', [aid, pid, uid, wid, s.state === 'paused' ? 'resume' : 'start'])

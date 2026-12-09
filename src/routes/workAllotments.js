@@ -664,10 +664,6 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
     const s = await allotState(tx, a.aid, a.pid, uid, wid)
     const open = async () => {
-      if (a.is_today) {
-        const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, uid])
-        if (eod) throw fail(409, 'Your EOD for this project is submitted.')
-      }
       // Starting a task auto-switches: stop whatever else (ticket or another task/project) is running first.
       await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
       await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, work_id, started_at) VALUES (?, ?, ?, ?, NOW())', [a.aid, a.pid, uid, wid])
@@ -772,8 +768,6 @@ r.post('/:aid/projects/:pid/timer', requirePerm('work_allotment', 'view'), async
     const s = await allotState(tx, a.aid, a.pid, uid)
     const open = async () => {
       if (!a.is_today) throw fail(409, 'Only today\'s allotted work can be timed.')
-      const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, uid])
-      if (eod) throw fail(409, 'Your EOD for this project is submitted, so the task is closed for today.')
       // Starting this project auto-switches: stop whatever else (ticket or another task/project) is running first.
       await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
       await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, started_at) VALUES (?, ?, ?, NOW())', [a.aid, a.pid, uid])
@@ -797,11 +791,6 @@ r.post('/:aid/projects/:pid/eod', requirePerm('work_allotment', 'view'), async (
   }).parse(req.body)
   const a = await myAllotted(req)
   try {
-    const s = await allotState({ query }, a.aid, a.pid, req.user.id)
-    if (s.state !== 'idle') {
-      await closeOpen({ query }, 'allotment_id = ? AND project_id = ? AND user_id = ?', [a.aid, a.pid, req.user.id])
-      await query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, action, note) VALUES (?, ?, ?, 'stop', 'Stopped automatically: EOD submitted')", [a.aid, a.pid, req.user.id])
-    }
     await query('INSERT INTO allot_eods (allotment_id, project_id, user_id, points) VALUES (?, ?, ?, ?)', [a.aid, a.pid, req.user.id, JSON.stringify(points)])
   } catch (e) {
     if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'The EOD for this project is already submitted. It cannot be changed.')

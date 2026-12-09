@@ -30,6 +30,7 @@ import ticketRoutes from './routes/tickets.js'
 import { closeStaleTimers, closeStaleTimersSoon } from './closeStaleTimers.js'
 import { sendCelebrations } from './celebrations.js'
 import eodRoutes from './routes/eods.js'
+import { autoSubmitEodsSoon, autoSubmitEods, sendEodDigest } from './eodAuto.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -38,6 +39,7 @@ app.use(express.json({ limit: '1mb' }))
 app.use(cookieParser())
 // The desktop agent uses a device token, not the browser cookie, so it is mounted before the CSRF header check.
 app.use('/api', closeStaleTimersSoon) // no timer keeps running past midnight or on a switched-off PC
+app.use('/api', autoSubmitEodsSoon) // saved EODs go in once the person's day is over (see eodAuto.js)
 app.use('/api/agent', agentRoutes)
 
 app.get('/api/health', (req, res) => res.json({ ok: true }))
@@ -47,14 +49,14 @@ app.get('/api/health', (req, res) => res.json({ ok: true }))
 app.get('/api/internal/close-stale-timers', async (req, res) => {
   const secret = process.env.CRON_SECRET
   if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
-  try { await closeStaleTimers(); res.json({ ok: true }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
+  try { await closeStaleTimers(); const eods = await autoSubmitEods(); res.json({ ok: true, eods }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
 })
 
 // Daily birthday / work-anniversary greetings (Vercel Cron at 9 AM IST; same secret as above).
 app.get('/api/internal/celebrations', async (req, res) => {
   const secret = process.env.CRON_SECRET
   if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
-  try { res.json({ ok: true, ...(await sendCelebrations()) }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
+  try { res.json({ ok: true, ...(await sendCelebrations()), eodDigest: await sendEodDigest() }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
 })
 
 // Uploaded employee photos (read-only, same origin through the dev proxy).
@@ -111,9 +113,9 @@ if (!process.env.VERCEL) {
     closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e))
   // Also run every 5 minutes so timers on switched-off PCs / left overnight are closed without a server restart.
   // Greetings: checked hourly; each one goes out once, from 9 AM office time.
-  const greet = () => sendCelebrations().catch(e => console.error('celebrations error:', e))
+  const greet = () => { sendCelebrations().catch(e => console.error('celebrations error:', e)); sendEodDigest().catch(e => console.error('eod digest error:', e)) }
   greet(); setInterval(greet, 60 * 60 * 1000)
-  setInterval(() => closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)), 5 * 60 * 1000)
+  setInterval(() => { closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)); autoSubmitEods().catch(e => console.error('eod auto-submit error:', e)) }, 5 * 60 * 1000)
   })
   // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
   import('./agentSockets.js').then(m => m.attach(server))

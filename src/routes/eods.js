@@ -8,7 +8,7 @@ import { z } from 'zod'
 import { query, transaction } from '../db.js'
 import { requirePerm } from '../middleware/permissions.js'
 import { officeToday } from '../officeTime.js'
-import { mailEodToAdmins } from '../eodMail.js'
+import { mailEodToAdmins, eodPreview } from '../eodMail.js'
 
 const r = Router()
 const fail = (status, message) => Object.assign(new Error(message), { status })
@@ -49,35 +49,70 @@ async function projectsFor(userId, date) {
   return [...seen.values()]
 }
 
-// Final step for submitted reports that belong to an allotted project: record it in allot_eods and
-// stop that project's timer, as the My Tasks EOD always did.
+// Submitted reports of an allotted project are also recorded in allot_eods (My Tasks shows them).
+// Submitting does NOT stop timers: people may keep working (overtime). Only check-out stops timers.
 async function closeAllotted(tx, userId, reports) {
   for (const x of reports) {
     if (!x.allotment_id) continue
-    await tx.query(`UPDATE allot_time_logs SET ended_at = UTC_TIMESTAMP(), seconds = TIMESTAMPDIFF(SECOND, started_at, UTC_TIMESTAMP())
-                     WHERE allotment_id = ? AND project_id = ? AND user_id = ? AND ended_at IS NULL`, [x.allotment_id, x.project_id, userId])
     await tx.query('INSERT IGNORE INTO allot_eods (allotment_id, project_id, user_id, points) VALUES (?, ?, ?, ?)',
       [x.allotment_id, x.project_id, userId, JSON.stringify(parse(x.points))])
   }
 }
 
-// Submits every saved report of the person's day. Used by "Submit" and by check-out. Returns how many.
-export async function submitSaved(userId, date = officeToday(), { auto = false } = {}) {
+// Submits every saved report of the person's day. Used by "Submit", check-out and the automatic
+// day-end submit. reason = why it was automatic (shown to admins), e.g. 'Submitted at check-out'.
+// Returns how many. Two servers racing: only the one whose UPDATE changed rows sends the email.
+export async function submitSaved(userId, date = officeToday(), { auto = false, reason = null } = {}) {
   const saved = await query("SELECT id, project_id, allotment_id, points FROM eod_reports WHERE user_id = ? AND eod_date = ? AND status = 'saved'", [userId, date])
   if (!saved.length) return 0
+  const ids = saved.map(s => s.id)
+  let changed = 0
   await transaction(async tx => {
-    await tx.query(`UPDATE eod_reports SET status = 'submitted', submitted_at = UTC_TIMESTAMP(), auto_submitted = ?
-                     WHERE user_id = ? AND eod_date = ? AND status = 'saved'`, [auto ? 1 : 0, userId, date])
-    await closeAllotted(tx, userId, saved)
+    const res = await tx.query(`UPDATE eod_reports SET status = 'submitted', submitted_at = UTC_TIMESTAMP(), auto_submitted = ?, auto_reason = ?
+                     WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'saved'`, [auto ? 1 : 0, auto ? reason : null, ...ids])
+    changed = res.affectedRows ?? res[0]?.affectedRows ?? 0
+    if (changed) await closeAllotted(tx, userId, saved)
   })
-  mailEodToAdmins(userId, date, saved.map(s => s.id), { auto }).catch(e => console.error('eod mail:', e.message))
-  return saved.length
+  if (!changed) return 0
+  // Awaited so a serverless function does not freeze before the email is out.
+  await mailEodToAdmins(userId, date, ids, { note: auto ? reason || 'Submitted automatically' : '' }).catch(e => console.error('eod mail:', e.message))
+  return changed
+}
+
+// Today's EOD state for one person: drives the widget reminder and the check-out confirmation.
+export async function eodToday(userId, date = officeToday()) {
+  const rows = await query("SELECT status, COUNT(*) AS n FROM eod_reports WHERE user_id = ? AND eod_date = ? GROUP BY status", [userId, date])
+  const n = s => Number(rows.find(r => r.status === s)?.n || 0)
+  return { date, saved: n('saved'), submitted: n('submitted') }
 }
 
 // GET /eods/projects?date= : projects (with their tasks) the signed-in person can report on.
 r.get('/projects', async (req, res) => {
   const date = ymd.safeParse(req.query.date).success ? req.query.date : officeToday()
   res.json({ date, projects: await projectsFor(req.user.id, date) })
+})
+
+// GET /eods/today : { saved, submitted } counts of my EODs today.
+r.get('/today', async (req, res) => res.json(await eodToday(req.user.id)))
+
+// POST /eods/preview { items?: [{ project_id, points }], note? } : the exact admin email for today's
+// EOD: my saved reports, with the given (not yet saved) items on top. Nothing is stored.
+r.post('/preview', async (req, res) => {
+  const b = z.object({ items: z.array(z.object({ project_id: z.coerce.number().int().positive(), points: z.array(z.string()).default([]) })).max(30).default([]),
+    note: z.string().max(120).optional() }).parse(req.body || {})
+  const date = officeToday()
+  const projects = await projectsFor(req.user.id, date)
+  const saved = await query(
+    `SELECT x.project_id, p.name AS project_name, x.points FROM eod_reports x JOIN project_master p ON p.id = x.project_id
+      WHERE x.user_id = ? AND x.eod_date = ? AND x.status = 'saved'`, [req.user.id, date])
+  const map = new Map(saved.map(x => [x.project_id, { project_name: x.project_name, points: parse(x.points) }]))
+  for (const it of b.items) {
+    const pts = it.points.map(s => s.trim()).filter(Boolean)
+    const name = projects.find(p => p.project_id === it.project_id)?.project_name || map.get(it.project_id)?.project_name
+    if (pts.length && name) map.set(it.project_id, { project_name: name, points: pts })
+  }
+  const reports = [...map.values()].sort((a, c) => a.project_name.localeCompare(c.project_name))
+  res.json({ date, count: reports.length, ...(await eodPreview(req.user.id, date, reports, { note: b.note || '' })) })
 })
 
 // GET /eods?from=&to=&user_id=&status= : the list (default: today).
@@ -93,7 +128,7 @@ r.get('/', async (req, res) => {
   // Admins never see someone's unsent drafts.
   if (isAdmin(req)) { where.push("(r.status = 'submitted' OR r.user_id = ?)"); params.push(req.user.id) }
   const rows = await query(
-    `SELECT r.id, r.user_id, DATE_FORMAT(r.eod_date, '%Y-%m-%d') AS eod_date, r.project_id, r.allotment_id, r.points, r.status, r.auto_submitted, e.department_id, dp.name AS department_name,
+    `SELECT r.id, r.user_id, DATE_FORMAT(r.eod_date, '%Y-%m-%d') AS eod_date, r.project_id, r.allotment_id, r.points, r.status, r.auto_submitted, r.auto_reason, e.department_id, dp.name AS department_name,
             r.updated_at, r.submitted_at, p.name AS project_name, u.name AS user_name, e.photo, e.emp_no, ro.name AS role_name
        FROM eod_reports r JOIN project_master p ON p.id = r.project_id JOIN users u ON u.id = r.user_id
        LEFT JOIN employees e ON e.user_id = r.user_id LEFT JOIN roles ro ON ro.id = e.role_id LEFT JOIN departments dp ON dp.id = e.department_id
