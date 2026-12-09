@@ -193,14 +193,39 @@ r.get('/active-work', requireDevice, async (req, res) => {
     return res.json({ working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown })
   }
   const run = breakdown.find(b => b.running)
-  if (run) return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown })
+  if (run) {
+    // Running task → "Project · Task" with the time on that task today.
+    const [lg] = await query(
+      `SELECT l.allotment_id AS aid, l.project_id AS pid, l.work_id AS wid, i.works FROM allot_time_logs l
+         JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+        WHERE l.user_id = ? AND l.ended_at IS NULL AND l.work_id IS NOT NULL ORDER BY l.started_at DESC LIMIT 1`, [uid])
+    const task = lg && normalizeWorks(lg.works).find(w => w.id === lg.wid)
+    if (task) {
+      const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, lg.aid, lg.pid, lg.wid])
+      return res.json({ working: true, kind: 'task', name: `${run.name} · ${task.text}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown })
+    }
+    return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown })
+  }
   res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown })
 })
 
-// Today's projects allotted to this person, with each timer's state — so the agent's "start your project"
-// gate can offer them as one-tap start buttons (no portal trip). Empty list → the gate sends them to the portal.
+// Tasks inside an allotted project (work_allotment_items.works). Same reading as routes/workAllotments.js.
+const strId = t => { let h = 5381; for (const c of t) h = ((h << 5) + h + c.charCodeAt(0)) >>> 0; return h.toString(36).padStart(6, '0').slice(-6) }
+const ids = a => (Array.isArray(a) ? [...new Set(a.map(Number).filter(n => n > 0))] : null)
+function normalizeWorks(raw) {
+  let arr = []
+  try { arr = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []) } catch {}
+  return arr.map(w => typeof w === 'string'
+    ? { id: strId(w), text: w, assignees: null }
+    : { id: w.id || strId(w.text || ''), text: w.text || '', assignees: ids(w.assignees) })
+}
+const assigned = (w, empId) => !w.assignees || w.assignees.includes(Number(empId))
+
+// Today's projects allotted to this person, each with MY open tasks and each task's timer state — so the agent's
+// "start your work" gate offers tasks as one-tap start buttons. Time is kept per TASK (as in the portal), never
+// per bare project: a project with no task for me yet comes back with tasks:[] and the gate says to add one.
 const myProjectsToday = uid => query(
-  `SELECT a.id AS aid, i.project_id AS pid, p.name
+  `SELECT a.id AS aid, i.project_id AS pid, i.id AS iid, i.works, p.name, e.id AS emp
      FROM work_allotments a
      JOIN work_allotment_items i ON i.allotment_id = a.id
      JOIN work_allotment_members m ON m.item_id = i.id
@@ -209,38 +234,44 @@ const myProjectsToday = uid => query(
     WHERE ${LOCAL('a.created_at')} = ${TODAY}
     ORDER BY p.name`, [uid])
 
+async function myTasks(row) {
+  const done = new Set((await query('SELECT work_id FROM allot_work_completions WHERE item_id = ? AND employee_id = ?', [row.iid, row.emp])).map(d => d.work_id))
+  return normalizeWorks(row.works).filter(w => w.text && assigned(w, row.emp) && !done.has(w.id))
+}
+
 r.get('/my-projects', requireDevice, async (req, res) => {
-  const rows = await myProjectsToday(req.device.user_id)
-  const projects = await Promise.all(rows.map(async r => ({ ...r, ...(await allotState({ query }, r.aid, r.pid, req.device.user_id)) })))
+  const uid = req.device.user_id
+  const rows = await myProjectsToday(uid)
+  const projects = await Promise.all(rows.map(async r => ({
+    aid: r.aid, pid: r.pid, name: r.name,
+    tasks: await Promise.all((await myTasks(r)).map(async w => ({ wid: w.id, name: w.text, ...(await allotState(db, r.aid, r.pid, uid, w.id)) }))),
+  })))
   res.json({ projects })
 })
 
-// Start (or resume) one allotted project's timer from the agent. Same guards as the portal:
-// only today's work, not after EOD, one timer at a time, and a running ticket blocks it.
+// Start (or resume) one of MY tasks from the agent. Same rules as the portal's task timer: today's allotment,
+// not after EOD, and starting it switches off whatever else is running (ticket or another task).
 r.post('/start-project', requireDevice, async (req, res) => {
-  const { aid, pid } = z.object({ aid: z.coerce.number().int(), pid: z.coerce.number().int() }).parse(req.body)
+  const { aid, pid, wid } = z.object({ aid: z.coerce.number().int(), pid: z.coerce.number().int(), wid: z.string().max(40).optional() }).parse(req.body)
   const uid = req.device.user_id
+  if (!wid) return res.status(400).json({ error: 'Pick a task to start. This version of the tracker needs an update to start tasks.' })
   const [allot] = await myProjectsToday(uid).then(rows => rows.filter(r => r.aid === aid && r.pid === pid))
   if (!allot) return res.status(404).json({ error: 'This project is not allotted to you today.' })
+  const task = (await myTasks(allot)).find(w => w.id === wid)
+  if (!task) return res.status(404).json({ error: 'This task is not given to you, or it is already complete.' })
   try {
     const out = await transaction(async tx => {
       await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid]) // one action at a time per person
-      const s = await allotState(tx, aid, pid, uid)
+      const s = await allotState(tx, aid, pid, uid, wid)
       if (s.state === 'running') return s
       const [eod] = await tx.query('SELECT 1 FROM allot_eods WHERE allotment_id = ? AND project_id = ? AND user_id = ?', [aid, pid, uid])
       if (eod) { const e = new Error('Your EOD for this project is submitted, so it is closed for today.'); e.status = 409; throw e }
-      const [tix] = await tx.query('SELECT t.ticket_no FROM ticket_time_logs l JOIN tickets t ON t.id = l.ticket_id WHERE l.user_id = ? AND l.ended_at IS NULL LIMIT 1', [uid])
-      if (tix) { const e = new Error(`A ticket timer is running on ${tix.ticket_no}. Pause or stop it first.`); e.status = 409; throw e }
-      const [other] = await tx.query(
-        `SELECT p.name FROM allot_time_logs l JOIN project_master p ON p.id = l.project_id
-          WHERE l.user_id = ? AND l.ended_at IS NULL AND NOT (l.allotment_id = ? AND l.project_id = ?) LIMIT 1`, [uid, aid, pid])
-      if (other) { const e = new Error(`Your timer is running on ${other.name}. Pause or stop it first.`); e.status = 409; throw e }
-      await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, started_at) VALUES (?, ?, ?, NOW())', [aid, pid, uid])
-      const action = s.state === 'paused' ? 'resume' : 'start'
-      await tx.query('INSERT INTO allot_time_events (allotment_id, project_id, user_id, action) VALUES (?, ?, ?, ?)', [aid, pid, uid, action])
-      return allotState(tx, aid, pid, uid)
+      await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
+      await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, work_id, started_at) VALUES (?, ?, ?, ?, NOW())', [aid, pid, uid, wid])
+      await tx.query('INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action) VALUES (?, ?, ?, ?, ?)', [aid, pid, uid, wid, s.state === 'paused' ? 'resume' : 'start'])
+      return allotState(tx, aid, pid, uid, wid)
     })
-    await audit(db, req, 'agent_started_project', 'work_allotment', aid, { project_id: pid })
+    await audit(db, req, 'agent_started_task', 'work_allotment', aid, { project_id: pid, work_id: wid })
     res.json(out)
   } catch (e) {
     res.status(e.status || 500).json({ error: e.status ? e.message : 'Could not start the timer.' })
