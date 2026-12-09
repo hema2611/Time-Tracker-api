@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { query, transaction, audit } from '../db.js'
 import { dayFor, today, projectSplit } from '../attendance.js'
 import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../allotTimer.js'
+import { manualCheck, undoCheckout, checkState } from './attendance.js'
 import config from '../config.js'
 import { toDbTime } from '../officeTime.js'
 import { publicConfig, deviceChannel, authorize } from '../realtime.js'
@@ -165,7 +166,19 @@ r.get('/today', requireDevice, async (req, res) => {
   res.json({ status: d.status, firstIn: d.firstIn, place: d.location?.in?.label || d.location?.in?.place || null, workMinutes: d.workMinutes, deskWorkMinutes: d.deskWorkMinutes,
     awayWorkMinutes: d.awayWorkMinutes, idleMinutes: d.idleMinutes, breakMinutes: d.breakMinutes, pieces: d.pieces,
     officeDayMinutes: d.officeDayMinutes, remainingMinutes: d.remainingMinutes, projects: await projectSplit(req.device.user_id, today(), d),
+    checkin: await checkState(req.device.user_id), // { in, out }: out set while checked out
     at: new Date().toISOString() })
+})
+
+// Check out / check in again / undo a check-out from the desktop agent — same rules as the web and phone.
+r.post('/checkin', requireDevice, async (req, res) => {
+  const { kind } = z.object({ kind: z.enum(['in', 'out', 'undo']) }).parse(req.body)
+  req.user = req.user || { id: req.device.user_id } // so the audit log names the person
+  try {
+    const out = kind === 'undo' ? await undoCheckout(req, req.device.user_id)
+      : await manualCheck(req, req.device.user_id, { kind }, `Desktop agent · ${req.device.name || 'PC'}`)
+    res.json(out)
+  } catch (e) { if (!e.status) throw e; res.status(e.status).json({ error: e.message }) }
 })
 
 r.get('/me', requireDevice, (req, res) =>

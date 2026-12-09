@@ -92,7 +92,57 @@ r.get('/checkin', async (req, res) => {
       official: d.official, pcAfterCheckoutMinutes: d.manual?.pcAfterCheckoutMinutes || 0 } })
 })
 
-// Check in (first one of the day counts) or check out (latest one counts). The time is the server's, not the phone's.
+// Check in (first one of the day counts) or check out (latest one counts). The time is the server's, not the device's.
+// Shared by the web (phone / PC page) and the desktop agent, so all three follow the same rules.
+export async function manualCheck(req, userId, b, device) {
+  const fail = (status, error) => Object.assign(new Error(error), { status })
+  const date = today()
+  const rows = await query('SELECT id, kind FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at, id', [userId, date])
+  const last = rows[rows.length - 1]
+  const checkedIn = rows.some(r => r.kind === 'in')
+  // Check-out works if the day started anywhere (phone check-in or the PC agent). It pauses working hours
+  // until the next check-in; check in again after a check-out to resume.
+  if (b.kind === 'out' && !checkedIn && !(await dayFor(userId, date)).firstIn) throw fail(400, 'Your day has not started yet: check in or turn on your PC first.')
+  if (b.kind === 'in' && last?.kind === 'in') throw fail(400, 'You are already checked in.')
+  const now = new Date().toISOString().slice(0, 23).replace('T', ' ')
+  const hasGps = b.lat !== undefined && b.lon !== undefined
+  const vals = [userId, date, b.kind, now, String(req.ip || '').slice(0, 45), hasGps ? b.lat : null, hasGps ? b.lon : null,
+    hasGps && b.acc !== undefined ? Math.round(b.acc) : null, String(device || '').slice(0, 255)]
+  // Two check-outs in a row: the later one moves the check-out to now (the latest counts). Otherwise a new row.
+  if (b.kind === 'out' && last?.kind === 'out') {
+    await query('UPDATE manual_checkins SET occurred_at = ?, ip = ?, lat = ?, lon = ?, acc = ?, device = ? WHERE id = ?', [...vals.slice(3), last.id])
+  } else {
+    await query('INSERT INTO manual_checkins (user_id, office_date, kind, occurred_at, ip, lat, lon, acc, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', vals)
+  }
+  await audit({ query }, req, b.kind === 'in' ? 'manual_check_in' : 'manual_check_out', 'user', userId, { gps: hasGps })
+  // Checking out stops any still-running project/ticket timers, so time stops counting when they leave.
+  let stopped = 0
+  if (b.kind === 'out') { try { stopped = await stopAllTimers({ query }, userId, 'Stopped automatically: checked out') } catch { /* best effort */ } }
+  // Checking out also submits any saved (not yet submitted) EODs of the day.
+  let eodsSubmitted = 0
+  if (b.kind === 'out') { try { eodsSubmitted = await submitSaved(userId, date, { auto: true, reason: 'Submitted at check-out' }) } catch (e) { console.error('eod auto-submit:', e.message) } }
+  return { ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped, eodsSubmitted }
+}
+
+// Undo an accidental check-out: removes the latest check-out, only within 2 minutes and only if nothing came after it.
+export async function undoCheckout(req, userId) {
+  const fail = (status, error) => Object.assign(new Error(error), { status })
+  const [last] = await query('SELECT id, kind, occurred_at FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at DESC, id DESC LIMIT 1', [userId, today()])
+  if (!last || last.kind !== 'out') throw fail(400, 'There is no check-out to undo.')
+  if (Date.now() - Date.parse(String(last.occurred_at).replace(' ', 'T') + 'Z') > 2 * 60 * 1000) throw fail(400, 'Too late to undo. Check in again instead.')
+  await query('DELETE FROM manual_checkins WHERE id = ?', [last.id])
+  await audit({ query }, req, 'manual_check_out_undo', 'user', userId, {})
+  return { ok: true }
+}
+
+// Today's check-in / check-out state from manual_checkins: in = first check-in; out = last check-out while it is the latest.
+export async function checkState(userId) {
+  const rows = await query('SELECT kind, occurred_at AS at FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at, id', [userId, today()])
+  const isoAt = x => x ? new Date(String(x.at).replace(' ', 'T') + 'Z').toISOString() : null
+  const last = rows[rows.length - 1]
+  return { in: isoAt(rows.find(r => r.kind === 'in')), out: isoAt(last?.kind === 'out' ? last : null) }
+}
+
 r.post('/checkin', async (req, res) => {
   if (!tracked(req.user.role)) return res.status(403).json({ error: 'Attendance is not tracked for your login.' })
   const b = z.object({
@@ -101,42 +151,13 @@ r.post('/checkin', async (req, res) => {
     lon: z.number().min(-180).max(180).optional(),
     acc: z.number().min(0).max(100000).optional(),
   }).parse(req.body)
-  const date = today()
-  const rows = await query('SELECT id, kind FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at, id', [req.user.id, date])
-  const last = rows[rows.length - 1]
-  const checkedIn = rows.some(r => r.kind === 'in')
-  // Check-out works if the day started anywhere (phone check-in or the PC agent). It pauses working hours
-  // until the next check-in; check in again after a check-out to resume.
-  if (b.kind === 'out' && !checkedIn && !(await dayFor(req.user.id, date)).firstIn) return res.status(400).json({ error: 'Your day has not started yet: check in or turn on your PC first.' })
-  if (b.kind === 'in' && last?.kind === 'in') return res.status(400).json({ error: 'You are already checked in.' })
-  const now = new Date().toISOString().slice(0, 23).replace('T', ' ')
-  const hasGps = b.lat !== undefined && b.lon !== undefined
-  const vals = [req.user.id, date, b.kind, now, String(req.ip || '').slice(0, 45), hasGps ? b.lat : null, hasGps ? b.lon : null,
-    hasGps && b.acc !== undefined ? Math.round(b.acc) : null, String(req.get('user-agent') || '').slice(0, 255)]
-  // Two check-outs in a row: the later one moves the check-out to now (the latest counts). Otherwise a new row.
-  if (b.kind === 'out' && last?.kind === 'out') {
-    await query('UPDATE manual_checkins SET occurred_at = ?, ip = ?, lat = ?, lon = ?, acc = ?, device = ? WHERE id = ?', [...vals.slice(3), last.id])
-  } else {
-    await query('INSERT INTO manual_checkins (user_id, office_date, kind, occurred_at, ip, lat, lon, acc, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', vals)
-  }
-  await audit({ query }, req, b.kind === 'in' ? 'manual_check_in' : 'manual_check_out', 'user', req.user.id, { gps: hasGps })
-  // Checking out stops any still-running project/ticket timers, so time stops counting when they leave.
-  let stopped = 0
-  if (b.kind === 'out') { try { stopped = await stopAllTimers({ query }, req.user.id, 'Stopped automatically: checked out') } catch { /* best effort */ } }
-  // Checking out also submits any saved (not yet submitted) EODs of the day.
-  let eodsSubmitted = 0
-  if (b.kind === 'out') { try { eodsSubmitted = await submitSaved(req.user.id, date, { auto: true, reason: 'Submitted at check-out' }) } catch (e) { console.error('eod auto-submit:', e.message) } }
-  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped, eodsSubmitted })
+  try { res.json(await manualCheck(req, req.user.id, b, req.get('user-agent'))) }
+  catch (e) { if (!e.status) throw e; res.status(e.status).json({ error: e.message }) }
 })
 
-// Undo an accidental check-out: removes my latest check-out, only within 2 minutes and only if nothing came after it.
 r.delete('/checkin/out', async (req, res) => {
-  const [last] = await query('SELECT id, kind, occurred_at FROM manual_checkins WHERE user_id = ? AND office_date = ? ORDER BY occurred_at DESC, id DESC LIMIT 1', [req.user.id, today()])
-  if (!last || last.kind !== 'out') return res.status(400).json({ error: 'There is no check-out to undo.' })
-  if (Date.now() - Date.parse(String(last.occurred_at).replace(' ', 'T') + 'Z') > 2 * 60 * 1000) return res.status(400).json({ error: 'Too late to undo. Check in again instead.' })
-  await query('DELETE FROM manual_checkins WHERE id = ?', [last.id])
-  await audit({ query }, req, 'manual_check_out_undo', 'user', req.user.id, {})
-  res.json({ ok: true })
+  try { res.json(await undoCheckout(req, req.user.id)) }
+  catch (e) { if (!e.status) throw e; res.status(e.status).json({ error: e.message }) }
 })
 
 // One person's day. Default: me, today.
