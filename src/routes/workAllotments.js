@@ -26,21 +26,31 @@ async function departmentNames() {
 
 const newId = () => randomBytes(3).toString('hex') // 6-char hex, stable per session
 
-// Normalize works from DB (string[] backward compat → {id,text,priority}[])
+// Works are stored as JSON on the item: { id, text, priority, assignees, by }.
+//   assignees = employee ids doing this task (older rows have none: everyone on the project does it).
+//   by        = employee id when the person added the task for themselves from My Tasks.
 const strId = s => { let h = 5381; for (const c of s) h = ((h << 5) + h + c.charCodeAt(0)) >>> 0; return h.toString(36).padStart(6,'0').slice(-6) }
+const ids = a => (Array.isArray(a) ? [...new Set(a.map(Number).filter(n => n > 0))] : null)
 function normalizeWorks(raw) {
   let arr = []
   try { arr = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []) } catch {}
   return arr.map(w => typeof w === 'string'
-    ? { id: strId(w), text: w, priority: null }
-    : { id: w.id || strId(w.text || ''), text: w.text || '', priority: w.priority || null })
+    ? { id: strId(w), text: w, priority: null, assignees: null, by: null }
+    : { id: w.id || strId(w.text || ''), text: w.text || '', priority: w.priority || null, assignees: ids(w.assignees), by: w.by ? Number(w.by) : null })
 }
+// Is this task given to this employee? A task without assignees belongs to everyone on the project.
+const assigned = (w, empId) => !w.assignees || w.assignees.includes(Number(empId))
+// Who does the task, among the project's people.
+const doers = (w, emps) => emps.filter(e => assigned(w, e.id))
 
 // Serialize works for DB storage, ensuring each has a stable id
 function serializeWorks(arr) {
   return JSON.stringify(arr.map(w => {
     if (typeof w === 'string') return { id: strId(w), text: w, priority: null }
-    return { id: w.id || newId(), text: (w.text || '').trim(), priority: w.priority || null }
+    const out = { id: w.id || newId(), text: (w.text || '').trim(), priority: w.priority || null }
+    if (w.assignees) out.assignees = ids(w.assignees)
+    if (w.by) out.by = Number(w.by)
+    return out
   }).filter(w => w.text))
 }
 
@@ -51,6 +61,7 @@ const workInput = z.union([
     id: z.string().max(36).optional(),
     text: z.string().trim().max(500).min(1),
     priority: z.enum(['high', 'medium', 'low']).nullable().optional(),
+    assignees: z.array(z.coerce.number().int().positive()).optional(),
   }),
 ])
 const item = z.object({
@@ -59,16 +70,24 @@ const item = z.object({
     .transform(a => [...new Set(a)]),
   works: z.array(workInput)
     .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
-    .refine(a => a.length > 0, 'Enter at least one work for each project.').refine(a => a.length <= 50, 'At most 50 works per project.'),
+    .refine(a => a.length <= 50, 'At most 50 works per project.'), // tasks are optional
 })
 const body = z.object({
-  department_id: z.coerce.number({ message: 'Select a department.' }).int().positive({ message: 'Select a department.' }),
+  // Optional: when left out, the department is taken from the people picked.
+  department_id: z.coerce.number().int().positive().nullable().optional(),
   items: z.array(item).min(1, 'Add at least one project.').max(30),
 }).superRefine((v, ctx) => {
   const seen = new Set()
   v.items.forEach((it, i) => {
     if (seen.has(it.project_id)) ctx.addIssue({ code: 'custom', path: ['items', i, 'project_id'], message: 'The same project is picked twice.' })
     seen.add(it.project_id)
+    // A task names who does it, and only people on that project.
+    const people = new Set(it.employee_ids)
+    it.works.forEach((w, j) => {
+      const a = (w.assignees || []).filter(e => people.has(e))
+      if (!a.length) ctx.addIssue({ code: 'custom', path: ['items', i, 'works', j, 'assignees'], message: `Pick who does "${w.text}".` })
+      else w.assignees = [...new Set(a)]
+    })
   })
 })
 
@@ -94,7 +113,15 @@ r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req,
     query("SELECT e.id, e.name, e.emp_no, e.photo, e.department_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated','inactive') ORDER BY e.name"),
     query("SELECT id, name FROM departments WHERE status = 'active' ORDER BY name"),
   ])
-  res.json({ departments, projects, employees })
+  // Default team: the people on each project (Project master). Off today: approved full-day leave today.
+  const [members, leave] = await Promise.all([
+    query("SELECT pm.project_id, pm.employee_id FROM project_master_members pm JOIN project_master p ON p.id = pm.project_id WHERE p.status = 'active'"),
+    query(`SELECT DISTINCT e.id FROM leave_requests l JOIN employees e ON e.user_id = l.user_id
+            WHERE l.type = 'leave' AND l.status = 'approved' AND ${TODAY} BETWEEN l.from_date AND l.to_date`),
+  ])
+  const teams = {}
+  for (const m of members) (teams[m.project_id] ||= []).push(m.employee_id)
+  res.json({ departments, projects: projects.map(p => ({ ...p, team: teams[p.id] || [] })), employees, off_today: leave.map(l => l.id) })
 })
 
 // ---- List (admin: all allotments; non-admin: forwarded to my-tasks) ----
@@ -129,7 +156,7 @@ async function buildAllotments(rows, ctx, { carry = false } = {}) {
       const by = [...(compBy.get(`${i.id}:${w.id}`) || [])]
       return { ...w, completed_by: by, completed: by.length > 0 } // completed = at least one assignee marked it done
     })
-    if (carry) works = works.filter(w => w.completed_by.length < emps.length) // still pending for at least one person
+    if (carry) works = works.filter(w => doers(w, emps).some(e => !w.completed_by.includes(e.id))) // still pending for at least one of its people
     itemBy.set(i.allotment_id, [...(itemBy.get(i.allotment_id) || []), {
       id: i.id, project_id: i.project_id, project_name: i.project_name, client_name: i.client_name, works, employees: emps,
     }])
@@ -138,10 +165,10 @@ async function buildAllotments(rows, ctx, { carry = false } = {}) {
   const tl = await timelines(ids, ctx.mine ? ctx.userId : null)
   // Attach each employee's per-task breakdown (seconds + state + completed) for this project.
   const empTasks = (a, i, e, t) => {
-    let works = i.works
+    let works = i.works.filter(w => assigned(w, e.id)) // only the tasks given to this person
     if (carry) works = works.filter(w => !doneByEmp(i.id, w.id, e.id)) // only this person's still-pending works
     return works.map(w => ({
-      id: w.id, text: w.text, priority: w.priority,
+      id: w.id, text: w.text, priority: w.priority, self_added: w.by === e.id,
       seconds: t.taskSeconds.get(String(w.id)) || 0,
       timer: t.taskTimers.get(String(w.id)) || { state: 'idle', auto_paused: false },
       completed: doneByEmp(i.id, w.id, e.id),
@@ -156,7 +183,7 @@ async function buildAllotments(rows, ctx, { carry = false } = {}) {
     items: withWork(a, ctx.mine ? own(itemBy.get(a.id) || []) : itemBy.get(a.id) || []),
     is_today: !!a.is_today, carry_over: carry, allot_date: a.allot_date || null,
     can_edit: !ctx.mine && !!a.is_today && (!!ctx.p.edit || (!!ctx.p.create && a.created_by === ctx.userId)),
-  })).filter(a => a.items.length && a.items.some(i => i.works.length))
+  })).filter(a => a.items.length && (!carry || a.items.some(i => i.works.length))) // a project with no tasks yet still shows today
 }
 
 r.get('/', requirePerm('work_allotment', 'view'), async (req, res) => {
@@ -327,7 +354,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
 
   // Build today projects
   const projects = todayItems.map(it => {
-    const works = normalizeWorks(it.works).map(w => ({
+    const works = normalizeWorks(it.works).filter(w => assigned(w, empId)).map(w => ({
       ...w,
       completed: completedSet.has(`${it.item_id}:${w.id}`),
       seconds: taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0,
@@ -342,7 +369,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
       allotment_date: it.allotment_date, is_today: true, self_allotted: !!it.self_allotted,
       eod_submitted: eodSet.has(`${it.allotment_id}:${it.project_id}`),
       project_seconds: projSeconds.get(it.project_id) || 0,
-      works, tickets: projectTickets,
+      works: works.map(w => ({ ...w, self_added: w.by === empId })), tickets: projectTickets,
     }
   })
 
@@ -350,7 +377,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   const overdue = []
   for (const it of pastItems) {
     const incompleteWorks = normalizeWorks(it.works)
-      .filter(w => !completedSet.has(`${it.item_id}:${w.id}`))
+      .filter(w => assigned(w, empId) && !completedSet.has(`${it.item_id}:${w.id}`))
     if (!incompleteWorks.length) continue
     // Skip if the same project is already in today's list
     const inToday = projects.some(p => p.project_id === it.project_id)
@@ -404,10 +431,17 @@ async function save(tx, allotmentId, b) {
     if (dup.length) throw fail(409, 'One of these people already has that project in another allotment today. Add the work to the existing allotment instead.')
   }
 
+  // Tasks a person added for themselves stay when the allotment is edited (if they are still on the project).
+  const before = new Map((await tx.query('SELECT project_id, works FROM work_allotment_items WHERE allotment_id = ?', [allotmentId]))
+    .map(r => [r.project_id, normalizeWorks(r.works)]))
   await tx.query('DELETE FROM work_allotment_items WHERE allotment_id = ?', [allotmentId])
   for (const it of b.items) {
+    const sent = new Set(it.works.map(w => w.id).filter(Boolean))
+    const kept = (before.get(it.project_id) || []).filter(w => w.by && !sent.has(w.id) && it.employee_ids.includes(w.by))
+    const prev = new Map((before.get(it.project_id) || []).map(w => [w.id, w]))
+    const works = [...it.works.map(w => ({ ...w, by: w.by ?? prev.get(w.id)?.by ?? null })), ...kept]
     const { insertId } = await tx.query('INSERT INTO work_allotment_items (allotment_id, project_id, works) VALUES (?, ?, ?)',
-      [allotmentId, it.project_id, serializeWorks(it.works)])
+      [allotmentId, it.project_id, serializeWorks(works)])
     for (const e of it.employee_ids) await tx.query('INSERT INTO work_allotment_members (item_id, employee_id) VALUES (?, ?)', [insertId, e])
   }
   await stopRemoved(tx, allotmentId)
@@ -427,8 +461,18 @@ async function stopRemoved(tx, allotmentId) {
   }
 }
 
+// No department sent: use the department most of the picked people are in.
+async function pickDepartment(b) {
+  if (b.department_id) return b.department_id
+  const eids = [...new Set(b.items.flatMap(i => i.employee_ids))]
+  const [row] = await query(`SELECT department_id, COUNT(*) AS n FROM employees WHERE id IN (${ph(eids)}) AND department_id IS NOT NULL
+                              GROUP BY department_id ORDER BY n DESC LIMIT 1`, eids)
+  return row?.department_id || null
+}
+
 r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
   const b = body.parse(req.body)
+  b.department_id = await pickDepartment(b)
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by) VALUES (?, ?)', [b.department_id, req.user.id])
     await save(tx, insertId, b)
@@ -470,7 +514,7 @@ const selfBody = z.object({
     project_id: z.coerce.number().int().positive({ message: 'Pick a project.' }),
     works: z.array(z.union([z.string().trim().max(500), selfWork]))
       .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
-      .refine(a => a.length > 0, 'Enter at least one work.').refine(a => a.length <= 50),
+      .refine(a => a.length <= 50),
   })).min(1, 'Add at least one project.').max(30),
 })
 
@@ -491,50 +535,50 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   if (existing.length) throw fail(409, 'One of these projects is already in your work for today.')
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
-    await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id] })) })
+    await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id], works: i.works.map(w => ({ ...w, assignees: [me.id], by: me.id })) })) })
     return insertId
   })
   res.status(201).json({ id })
 })
 
-// ---- Edit my works (non-admin: can only change the works list on an item they're on) ----
+// ---- My own tasks on a project allotted to me today ----
+// The list sent replaces only the tasks this person added themselves; tasks given by the allotter stay as they are.
 r.put('/items/:iid/works', requirePerm('work_allotment', 'view'), async (req, res) => {
   const iid = Number(req.params.iid)
-  const uid = req.user.id
   const { works } = z.object({
     works: z.array(z.union([z.string().trim().max(500), selfWork]))
       .transform(a => a.map(w => typeof w === 'string' ? { text: w } : w).filter(w => (w.text || '').trim()))
-      .refine(a => a.length > 0, 'Enter at least one work.').refine(a => a.length <= 50),
+      .refine(a => a.length <= 50, 'At most 50 tasks.'),
   }).parse(req.body)
 
-  // Verify user is on this item and it belongs to today's allotment
+  // Verify the person is on this item and it belongs to today's allotment
   const [item] = await query(
-    `SELECT i.id, i.allotment_id FROM work_allotment_items i
+    `SELECT i.id, i.works, e.id AS emp_id FROM work_allotment_items i
       JOIN work_allotment_members m ON m.item_id = i.id
       JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
       JOIN work_allotments a ON a.id = i.allotment_id AND ${LOCAL('a.created_at')} = ${TODAY}
-     WHERE i.id = ? LIMIT 1`, [uid, iid])
-  if (!item) throw fail(404, 'Item not found or not editable.')
+     WHERE i.id = ? LIMIT 1`, [req.user.id, iid])
+  if (!item) throw fail(404, 'This project is not allotted to you today.')
+  const me = item.emp_id
 
-  // Keep existing work ids where present
-  const existing = normalizeWorks((await query('SELECT works FROM work_allotment_items WHERE id = ?', [iid]))[0]?.works || '[]')
-  const existingById = new Map(existing.map(w => [w.id, w]))
-  const newWorks = works.map(w => {
-    const ex = w.id ? existingById.get(w.id) : null
-    return { id: ex?.id || w.id || newId(), text: w.text, priority: w.priority ?? ex?.priority ?? null }
+  const existing = normalizeWorks(item.works)
+  const mine = new Map(existing.filter(w => w.by === me).map(w => [w.id, w]))
+  const others = existing.filter(w => w.by !== me)
+  const newMine = works.map(w => {
+    const ex = w.id ? mine.get(w.id) : null
+    return { id: ex?.id || newId(), text: w.text, priority: w.priority ?? ex?.priority ?? null, assignees: [me], by: me }
   })
-  // A task someone already marked completed can't be removed or re-worded (undo the completion first).
-  const done = await query('SELECT DISTINCT work_id FROM allot_work_completions WHERE item_id = ?', [iid])
-  const keptById = new Map(newWorks.map(w => [w.id, w]))
-  for (const d of done) {
-    const ex = existingById.get(d.work_id)
-    if (!ex) continue
-    const nw = keptById.get(d.work_id)
+  // A task already marked completed can't be removed or re-worded (undo the completion first).
+  const done = new Set((await query('SELECT DISTINCT work_id FROM allot_work_completions WHERE item_id = ?', [iid])).map(d => d.work_id))
+  const kept = new Map(newMine.map(w => [w.id, w]))
+  for (const [id, ex] of mine) {
+    if (!done.has(id)) continue
+    const nw = kept.get(id)
     if (!nw) throw fail(400, 'A completed task can’t be removed. Reopen it first, then edit.')
-    if ((nw.text || '').trim() !== (ex.text || '').trim()) throw fail(400, 'A completed task can’t be edited. Reopen it first, then edit.')
+    if (nw.text.trim() !== ex.text.trim()) throw fail(400, 'A completed task can’t be edited. Reopen it first, then edit.')
   }
-  await query('UPDATE work_allotment_items SET works = ? WHERE id = ?', [JSON.stringify(newWorks), iid])
-  res.json({ ok: true, works: newWorks })
+  await query('UPDATE work_allotment_items SET works = ? WHERE id = ?', [serializeWorks([...others, ...newMine]), iid])
+  res.json({ ok: true, works: newMine })
 })
 
 // ---- Admin edit/delete ----
@@ -549,6 +593,7 @@ async function assertCanChange(req, id) {
 r.put('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, res) => {
   const b = body.parse(req.body)
   const a = await assertCanChange(req, req.params.id)
+  b.department_id = await pickDepartment(b)
   await transaction(async tx => {
     await tx.query('UPDATE work_allotments SET department_id = ? WHERE id = ?', [b.department_id, a.id])
     await save(tx, a.id, b)
@@ -590,7 +635,9 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
     'SELECT i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
   if (!itemRow) throw fail(404, 'Item not found.')
   const works = normalizeWorks(itemRow.works)
-  if (!works.find(w => w.id === wid)) throw fail(404, 'Task not found in this allotment.')
+  const [meT] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
+  const task = works.find(w => w.id === wid)
+  if (!task || !assigned(task, meT?.id)) throw fail(404, 'This task is not given to you.')
 
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
@@ -625,10 +672,10 @@ r.post('/:aid/projects/:pid/tasks/:wid/complete', requirePerm('work_allotment', 
     'SELECT i.id AS item_id, i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
   if (!itemRow) throw fail(404, 'Item not found.')
   const works = normalizeWorks(itemRow.works)
-  if (!works.find(w => w.id === wid)) throw fail(404, 'Task not found.')
-
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
   if (!me) throw fail(400, 'Employee record not found.')
+  const task = works.find(w => w.id === wid)
+  if (!task || !assigned(task, me.id)) throw fail(404, 'This task is not given to you.')
 
   // Stop running timer for this task
   const s = await allotState({ query }, a.aid, a.pid, uid, wid)
@@ -667,13 +714,15 @@ r.post('/items/:iid/tasks/:wid/complete', requirePerm('work_allotment', 'view'),
   const iid = Number(req.params.iid)
   const wid = req.params.wid
   const [itemRow] = await query(
-    `SELECT i.id FROM work_allotment_items i
+    `SELECT i.id, i.works FROM work_allotment_items i
       JOIN work_allotment_members m ON m.item_id = i.id
       JOIN employees e ON e.id = m.employee_id AND e.user_id = ?
       WHERE i.id = ? LIMIT 1`, [uid, iid])
   if (!itemRow) throw fail(404, 'Item not found.')
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
   if (!me) throw fail(400, 'Employee record not found.')
+  const task = normalizeWorks(itemRow.works).find(w => w.id === wid)
+  if (!task || !assigned(task, me.id)) throw fail(404, 'This task is not given to you.')
   // Stop this task's timer if it is running (same as the today-route complete)
   const open = await query(
     `SELECT DISTINCT l.allotment_id, l.project_id FROM allot_time_logs l JOIN work_allotment_items i
