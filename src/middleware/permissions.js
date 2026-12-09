@@ -23,6 +23,8 @@ export const MODULES = [
   { group: 'Work', key: 'work_allotment', label: 'Work Allotment' },
   // Ticketing: view = see, log time, comment; create = raise; edit = change any ticket, status, delete.
   { group: 'Work', key: 'tickets', label: 'Ticketing System' },
+  // Special access: raise a ticket for other people (or for no one). Without it a new ticket is assigned to its raiser.
+  { group: 'Work', key: 'tickets_for_others', label: 'Raise tickets for others', actions: ['create'], hint: 'Create = pick who a new ticket is assigned to' },
 ]
 // `actions` = the boxes that mean something for that screen; missing = all three.
 for (const m of MODULES) m.actions ||= ['create', 'edit', 'view']

@@ -400,6 +400,11 @@ r.post('/', requirePerm('tickets', 'create'), receiveCreate, async (req, res) =>
       ? { ...req.body, type: 'bug', priority: 'medium', reported_by: 'client', reporter_name: req.user.name, due_date: null, assignee_ids: [] }
       : req.body)
     if (b.due_date && b.due_date < officeToday()) throw fail(400, 'Due date must be today or a future date.')
+    // Staff without the "Raise tickets for others" access always get the ticket themselves (as the form shows).
+    if (!isAdmin(req) && !isClient(req) && !req.perms?.modules?.tickets_for_others?.create) {
+      const me = await myEmployeeId(req.user.id)
+      b.assignee_ids = me ? [me] : []
+    }
     const out = await transaction(async tx => {
       const [p] = await tx.query('SELECT id, name, ticket_prefix FROM project_master WHERE id = ? FOR UPDATE', [b.project_id])
       if (!p) throw fail(400, 'That project no longer exists.')
