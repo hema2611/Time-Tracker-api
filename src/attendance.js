@@ -26,9 +26,12 @@ const AWAY = { lock: 'Screen locked', suspend: 'Sleep', idle_start: 'Idle' }
 
 // Answers to the agent's "what was this break?" question. work: true = it was work away from the desk.
 export const BREAK_REASONS = {
-  lunch: { label: 'Lunch' }, tea: { label: 'Tea / coffee' }, personal: { label: 'Personal' },
-  meeting: { label: 'Meeting', work: true }, client_call: { label: 'Client call', work: true },
-  training: { label: 'Training / learning', work: true }, work_away: { label: 'Work away from desk', work: true },
+  tea: { label: 'Tea / coffee break' }, lunch: { label: 'Lunch / meal break' }, personal: { label: 'Personal' },
+  meeting: { label: 'Team meeting / discussion', work: true }, client_call: { label: 'Client meeting / call', work: true },
+  training: { label: 'Learning / research', work: true },
+  office_event: { label: 'Office event' }, // not work and not a personal break: listed under its own name
+  // No longer offered by the agent (removed Dec 2026). Kept so answers already given still count as work.
+  work_away: { label: 'Work away from desk', work: true },
   pc_issue: { label: 'PC / power / internet problem' },
   other: { label: 'Other' }, // the person types the reason; counted as a break
 }
