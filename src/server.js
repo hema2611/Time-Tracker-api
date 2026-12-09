@@ -29,6 +29,7 @@ import workAllotmentRoutes from './routes/workAllotments.js'
 import ticketRoutes from './routes/tickets.js'
 import { closeStaleTimers, closeStaleTimersSoon } from './closeStaleTimers.js'
 import { sendCelebrations } from './celebrations.js'
+import eodRoutes from './routes/eods.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -76,6 +77,7 @@ app.use('/api/leaves', requireAuth, leaveRoutes)
 app.use('/api/project-repositories', requireAuth, projectRepoRoutes)
 app.use('/api/reimbursements', requireAuth, reimbursementRoutes)
 app.use('/api/work-allotments', requireAuth, workAllotmentRoutes)
+app.use('/api/eods', requireAuth, eodRoutes)
 app.use('/api/tickets', requireAuth, ticketRoutes)
 app.use('/api/attendance', requireAuth, attendanceRoutes)
 app.use('/api/push', requireAuth, pushRoutes)

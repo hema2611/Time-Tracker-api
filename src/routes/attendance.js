@@ -8,6 +8,7 @@ import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, offi
 import { stopAllTimers } from '../allotTimer.js'
 import { kick } from '../agentSockets.js'
 import { tellDevices } from '../realtime.js'
+import { submitSaved } from './eods.js'
 import config from '../config.js'
 
 const r = Router()
@@ -122,7 +123,10 @@ r.post('/checkin', async (req, res) => {
   // Checking out stops any still-running project/ticket timers, so time stops counting when they leave.
   let stopped = 0
   if (b.kind === 'out') { try { stopped = await stopAllTimers({ query }, req.user.id, 'Stopped automatically: checked out') } catch { /* best effort */ } }
-  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped })
+  // Checking out also submits any saved (not yet submitted) EODs of the day.
+  let eodsSubmitted = 0
+  if (b.kind === 'out') { try { eodsSubmitted = await submitSaved(req.user.id, date, { auto: true }) } catch (e) { console.error('eod auto-submit:', e.message) } }
+  res.json({ ok: true, kind: b.kind, at: new Date(now.replace(' ', 'T') + 'Z').toISOString(), stoppedTimers: stopped, eodsSubmitted })
 })
 
 // Undo an accidental check-out: removes my latest check-out, only within 2 minutes and only if nothing came after it.
