@@ -15,16 +15,25 @@ export const newSessionToken = () => crypto.randomBytes(16).toString('hex')
 export const isPhone = req => /Android|iPhone|iPad|iPod|Mobile/i.test(req.get('user-agent') || '')
 const slot = sid => String(sid || '').startsWith('p:') ? ['phone_session_token', sid.slice(2)] : ['session_token', sid]
 // New sign-in on this kind of device: replaces only the same kind's session. Returns the sid for the cookie.
+// Local development shares the staging database, so a local sign-in must not replace the staging
+// session (that signed people out of both). Locally the sid is "l:<token>" and is never stored:
+// the one-device rule only applies on staging / live (NODE_ENV=production).
+const LOCAL = config.env !== 'production'
 export async function startSession(userId, req, extraSet = '', extraArgs = []) {
   const token = newSessionToken(), phone = isPhone(req)
+  if (LOCAL) {
+    if (extraSet) await query(`UPDATE users SET ${extraSet.trim().replace(/,$/, '')} WHERE id = ?`, [...extraArgs, userId])
+    return `l:${token}`
+  }
   await query(`UPDATE users SET ${extraSet}${phone ? 'phone_session_token' : 'session_token'} = ? WHERE id = ?`, [...extraArgs, token, userId])
   return phone ? `p:${token}` : token
 }
 export async function endSession(userId, sid) {
+  if (String(sid || '').startsWith('l:')) return
   const [col, token] = slot(sid)
   await query(`UPDATE users SET ${col} = NULL WHERE id = ? AND ${col} = ?`, [userId, token])
 }
-const sessionLive = (user, sid) => { const [col, token] = slot(sid); return !!token && token === user[col] }
+const sessionLive = (user, sid) => { if (String(sid || '').startsWith('l:')) return LOCAL; const [col, token] = slot(sid); return !!token && token === user[col] }
 export const cookieOptions = {
   httpOnly: true,
   sameSite: 'lax',
