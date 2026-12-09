@@ -206,7 +206,43 @@ r.get('/active-work', requireDevice, async (req, res) => {
     }
     return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown })
   }
-  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown })
+  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown, paused: await lastPausedTask(uid) })
+})
+
+// The task this person paused most recently today (and has not restarted) — so the widget can offer "Resume".
+async function lastPausedTask(uid) {
+  const [ev] = await query(
+    `SELECT e.allotment_id AS aid, e.project_id AS pid, e.work_id AS wid, i.works, p.name AS project
+       FROM allot_time_events e
+       JOIN work_allotment_items i ON i.allotment_id = e.allotment_id AND i.project_id = e.project_id
+       JOIN project_master p ON p.id = e.project_id
+      WHERE e.user_id = ? AND e.work_id IS NOT NULL AND ${LOCAL('e.at')} = ${TODAY}
+      ORDER BY e.id DESC LIMIT 1`, [uid])
+  if (!ev) return null
+  const s = await allotState(db, ev.aid, ev.pid, uid, ev.wid)
+  const task = normalizeWorks(ev.works).find(w => w.id === ev.wid)
+  if (s.state !== 'paused' || !task) return null
+  const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, ev.aid, ev.pid, ev.wid])
+  return { aid: ev.aid, pid: ev.pid, wid: ev.wid, name: `${ev.project} · ${task.text}`, seconds: Number(ts?.seconds) || 0 }
+}
+
+// Pause whatever task/project timer is running (from the widget). Tickets are paused in the portal.
+r.post('/pause-work', requireDevice, async (req, res) => {
+  const uid = req.device.user_id
+  const paused = await transaction(async tx => {
+    await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
+    const open = await tx.query('SELECT DISTINCT allotment_id, project_id, work_id FROM allot_time_logs WHERE user_id = ? AND ended_at IS NULL', [uid])
+    for (const o of open) {
+      await closeOpen(tx, `allotment_id = ? AND project_id = ? AND user_id = ? AND ${o.work_id === null ? 'work_id IS NULL' : 'work_id = ?'}`,
+        o.work_id === null ? [o.allotment_id, o.project_id, uid] : [o.allotment_id, o.project_id, uid, o.work_id])
+      await tx.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'pause', 'Paused from the desktop widget')",
+        [o.allotment_id, o.project_id, uid, o.work_id])
+    }
+    return open.length
+  })
+  if (!paused) return res.status(409).json({ error: 'No task timer is running.' })
+  await audit(db, req, 'agent_paused_work', 'work_allotment', null, { count: paused })
+  res.json({ ok: true })
 })
 
 // Tasks inside an allotted project (work_allotment_items.works). Same reading as routes/workAllotments.js.
