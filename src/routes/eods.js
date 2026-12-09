@@ -63,19 +63,21 @@ async function closeAllotted(tx, userId, reports) {
 // day-end submit. reason = why it was automatic (shown to admins), e.g. 'Submitted at check-out'.
 // Returns how many. Two servers racing: only the one whose UPDATE changed rows sends the email.
 export async function submitSaved(userId, date = officeToday(), { auto = false, reason = null } = {}) {
-  const saved = await query("SELECT id, project_id, allotment_id, points FROM eod_reports WHERE user_id = ? AND eod_date = ? AND status = 'saved'", [userId, date])
+  const saved = await query("SELECT id, project_id, allotment_id, points, sent_count FROM eod_reports WHERE user_id = ? AND eod_date = ? AND status = 'saved'", [userId, date])
   if (!saved.length) return 0
   const ids = saved.map(s => s.id)
   let changed = 0
   await transaction(async tx => {
-    const res = await tx.query(`UPDATE eod_reports SET status = 'submitted', submitted_at = UTC_TIMESTAMP(), auto_submitted = ?, auto_reason = ?
+    const res = await tx.query(`UPDATE eod_reports SET status = 'submitted', submitted_at = UTC_TIMESTAMP(), auto_submitted = ?, auto_reason = ?, sent_count = JSON_LENGTH(points)
                      WHERE id IN (${ids.map(() => '?').join(',')}) AND status = 'saved'`, [auto ? 1 : 0, auto ? reason : null, ...ids])
     changed = res.affectedRows ?? res[0]?.affectedRows ?? 0
     if (changed) await closeAllotted(tx, userId, saved)
   })
   if (!changed) return 0
   // Awaited so a serverless function does not freeze before the email is out.
-  await mailEodToAdmins(userId, date, ids, { note: auto ? reason || 'Submitted automatically' : '' }).catch(e => console.error('eod mail:', e.message))
+  // Points already emailed earlier today (an EOD added to after submitting) are marked; only the rest is "new".
+  const sentBefore = Object.fromEntries(saved.map(s => [s.id, Number(s.sent_count) || 0]))
+  await mailEodToAdmins(userId, date, ids, { note: auto ? reason || 'Submitted automatically' : '', sentBefore }).catch(e => console.error('eod mail:', e.message))
   return changed
 }
 
@@ -103,13 +105,15 @@ r.post('/preview', async (req, res) => {
   const date = officeToday()
   const projects = await projectsFor(req.user.id, date)
   const saved = await query(
-    `SELECT x.project_id, p.name AS project_name, x.points FROM eod_reports x JOIN project_master p ON p.id = x.project_id
-      WHERE x.user_id = ? AND x.eod_date = ? AND x.status = 'saved'`, [req.user.id, date])
-  const map = new Map(saved.map(x => [x.project_id, { project_name: x.project_name, points: parse(x.points) }]))
+    `SELECT x.project_id, p.name AS project_name, x.points, x.sent_count, x.status FROM eod_reports x JOIN project_master p ON p.id = x.project_id
+      WHERE x.user_id = ? AND x.eod_date = ?`, [req.user.id, date])
+  const sentOf = new Map(saved.map(x => [x.project_id, { name: x.project_name, sent: parse(x.points).slice(0, Number(x.sent_count) || 0) }]))
+  const map = new Map(saved.filter(x => x.status === 'saved').map(x => [x.project_id, { project_name: x.project_name, points: parse(x.points), from: Number(x.sent_count) || 0 }]))
   for (const it of b.items) {
     const pts = it.points.map(s => s.trim()).filter(Boolean)
-    const name = projects.find(p => p.project_id === it.project_id)?.project_name || map.get(it.project_id)?.project_name
-    if (pts.length && name) map.set(it.project_id, { project_name: name, points: pts })
+    const prev = sentOf.get(it.project_id)?.sent || []
+    const name = projects.find(p => p.project_id === it.project_id)?.project_name || sentOf.get(it.project_id)?.name
+    if (pts.length && name) map.set(it.project_id, { project_name: name, points: [...prev, ...pts], from: prev.length })
   }
   const reports = [...map.values()].sort((a, c) => a.project_name.localeCompare(c.project_name))
   res.json({ date, count: reports.length, ...(await eodPreview(req.user.id, date, reports, { note: b.note || '' })) })
@@ -126,9 +130,9 @@ r.get('/', async (req, res) => {
   if (isAdmin(req) && Number(req.query.department_id)) { where.push('e.department_id = ?'); params.push(Number(req.query.department_id)) }
   if (['saved', 'submitted'].includes(req.query.status)) { where.push('r.status = ?'); params.push(req.query.status) }
   // Admins never see someone's unsent drafts.
-  if (isAdmin(req)) { where.push("(r.status = 'submitted' OR r.user_id = ?)"); params.push(req.user.id) }
+  if (isAdmin(req)) { where.push("(r.status = 'submitted' OR r.sent_count > 0 OR r.user_id = ?)"); params.push(req.user.id) }
   const rows = await query(
-    `SELECT r.id, r.user_id, DATE_FORMAT(r.eod_date, '%Y-%m-%d') AS eod_date, r.project_id, r.allotment_id, r.points, r.status, r.auto_submitted, r.auto_reason, e.department_id, dp.name AS department_name,
+    `SELECT r.id, r.user_id, DATE_FORMAT(r.eod_date, '%Y-%m-%d') AS eod_date, r.project_id, r.allotment_id, r.points, r.sent_count, r.status, r.auto_submitted, r.auto_reason, e.department_id, dp.name AS department_name,
             r.updated_at, r.submitted_at, p.name AS project_name, u.name AS user_name, e.photo, e.emp_no, ro.name AS role_name
        FROM eod_reports r JOIN project_master p ON p.id = r.project_id JOIN users u ON u.id = r.user_id
        LEFT JOIN employees e ON e.user_id = r.user_id LEFT JOIN roles ro ON ro.id = e.role_id LEFT JOIN departments dp ON dp.id = e.department_id
@@ -138,16 +142,21 @@ r.get('/', async (req, res) => {
     ? await query("SELECT u.id AS user_id, u.name, e.department_id FROM users u LEFT JOIN employees e ON e.user_id = u.id WHERE u.role NOT IN ('admin','client') AND u.status = 'active' ORDER BY u.name")
     : []
   const departments = isAdmin(req) ? await query("SELECT id, name FROM departments WHERE status = 'active' ORDER BY name") : []
-  res.json({ from, to: params[1], reports: rows.map(x => ({ ...x, points: parse(x.points), auto_submitted: !!x.auto_submitted })), employees, departments })
+  // Someone else's EOD that is being added to: admins see it as submitted, with only the points already sent.
+  const view = x => (x.status === 'saved' && x.user_id !== req.user.id && x.sent_count > 0
+    ? { ...x, status: 'submitted', points: parse(x.points).slice(0, x.sent_count) } : { ...x, points: parse(x.points) })
+  res.json({ from, to: params[1], reports: rows.map(x => ({ ...view(x), auto_submitted: !!x.auto_submitted })), employees, departments })
 })
 
 // Saves one project's EOD for today (insert or update the draft). Submitted ones are refused.
 async function upsert(userId, date, projects, item) {
   const proj = projects.find(p => p.project_id === item.project_id)
   if (!proj) throw fail(403, 'You can write an EOD only for projects assigned to you.')
-  const [have] = await query('SELECT id, status FROM eod_reports WHERE user_id = ? AND eod_date = ? AND project_id = ?', [userId, date, item.project_id])
-  if (have?.status === 'submitted') throw fail(409, `Your EOD for ${proj.project_name} is already submitted for today.`)
-  if (have) await query('UPDATE eod_reports SET points = ?, allotment_id = ? WHERE id = ?', [JSON.stringify(item.points), proj.allotment_id, have.id])
+  const [have] = await query('SELECT id, status, points, sent_count FROM eod_reports WHERE user_id = ? AND eod_date = ? AND project_id = ?', [userId, date, item.project_id])
+  // Already submitted (or submitted, then added to): keep the points the admins already have and put the
+  // new ones after them. The report is 'saved' again until the next submit sends the update.
+  const sent = have ? parse(have.points).slice(0, Number(have.sent_count) || 0) : []
+  if (have) await query("UPDATE eod_reports SET points = ?, allotment_id = ?, status = 'saved' WHERE id = ?", [JSON.stringify([...sent, ...item.points]), proj.allotment_id, have.id])
   else await query('INSERT INTO eod_reports (user_id, eod_date, project_id, allotment_id, points) VALUES (?, ?, ?, ?, ?)',
     [userId, date, item.project_id, proj.allotment_id, JSON.stringify(item.points)])
 }
