@@ -41,10 +41,13 @@ async function projectsFor(userId, date) {
     if (have) have.tasks.push(...tasks)
     else seen.set(x.project_id, { project_id: x.project_id, project_name: x.project_name, allotment_id: x.allotment_id, tasks, allotted: true })
   }
+  // QA / testers are virtual members of every active project, so their EOD can cover any of them.
   const members = await query(
-    `SELECT p.id AS project_id, p.name AS project_name FROM project_master_members pm
-       JOIN employees e ON e.id = pm.employee_id AND e.user_id = ? JOIN project_master p ON p.id = pm.project_id
-      WHERE p.status = 'active' ORDER BY p.name`, [userId])
+    `SELECT p.id AS project_id, p.name AS project_name FROM project_master p
+      WHERE p.status = 'active' AND (
+        EXISTS (SELECT 1 FROM project_master_members pm JOIN employees e ON e.id = pm.employee_id WHERE pm.project_id = p.id AND e.user_id = ?)
+        OR EXISTS (SELECT 1 FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = ? AND r.is_qa = 1)
+      ) ORDER BY p.name`, [userId, userId])
   for (const m of members) if (!seen.has(m.project_id)) seen.set(m.project_id, { ...m, allotment_id: null, tasks: [], allotted: false })
   return [...seen.values()]
 }

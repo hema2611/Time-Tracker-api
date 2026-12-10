@@ -273,7 +273,11 @@ r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
   const [projects, employees, members] = await Promise.all([
     query("SELECT id, name, ticket_prefix, client_name, status FROM project_master ORDER BY status = 'active' DESC, name"),
     query("SELECT e.id, e.name, e.emp_no, e.photo, e.user_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') AND NOT EXISTS (SELECT 1 FROM users au WHERE au.id = e.user_id AND au.role = 'admin') ORDER BY e.name"),
-    query('SELECT project_id, employee_id FROM project_master_members'),
+    // QA / testers are virtual members of every active project, so they surface in the assignee picker too.
+    query(`SELECT project_id, employee_id FROM project_master_members
+           UNION
+           SELECT p.id AS project_id, e.id AS employee_id FROM project_master p JOIN roles r ON r.is_qa = 1 JOIN employees e ON e.role_id = r.id
+            WHERE p.status = 'active' AND e.status NOT IN ('resigned','terminated')`),
   ])
   // Employees assigned to each project, so the assignee picker can surface them first.
   const byProject = new Map()

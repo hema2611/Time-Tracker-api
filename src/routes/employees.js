@@ -23,7 +23,7 @@ const r = Router()
 // Birthday is day + month only (no year, so no age); no phone, Aadhaar, bank or email.
 r.get('/directory', async (req, res) => {
   const rows = await query(
-    `SELECT e.id, e.emp_no, e.name, e.photo, e.status, e.join_date, r.name AS role_name,
+    `SELECT e.id, e.emp_no, e.name, e.photo, e.status, e.join_date, r.name AS role_name, r.is_qa,
             DATE_FORMAT(e.date_of_birth, '%m-%d') AS birthday
        FROM employees e
        LEFT JOIN roles r ON r.id = e.role_id

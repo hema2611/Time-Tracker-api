@@ -154,7 +154,13 @@ r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req,
   ])
   // Default team: the people on each project (Project master). Off today: approved full-day leave today.
   const [members, leave] = await Promise.all([
-    query("SELECT pm.project_id, pm.employee_id FROM project_master_members pm JOIN project_master p ON p.id = pm.project_id WHERE p.status = 'active'"),
+    // QA / testers count as team on every active project (virtual membership — no stored rows).
+    query(`SELECT project_id, employee_id FROM (
+             SELECT pm.project_id, pm.employee_id FROM project_master_members pm JOIN project_master p ON p.id = pm.project_id WHERE p.status = 'active'
+             UNION
+             SELECT p.id AS project_id, e.id AS employee_id FROM project_master p JOIN roles r ON r.is_qa = 1 JOIN employees e ON e.role_id = r.id
+              WHERE p.status = 'active' AND e.status NOT IN ('resigned','terminated','inactive')
+           ) t`),
     query(`SELECT DISTINCT e.id FROM leave_requests l JOIN employees e ON e.user_id = l.user_id
             WHERE l.type = 'leave' AND l.status = 'approved' AND ${TODAY} BETWEEN l.from_date AND l.to_date`),
   ])
@@ -472,7 +478,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     .map(t => ({ ...t, timer_state: ticketTimers.get(t.id) || 'idle', seconds: ticketSecs.get(t.id) || 0 }))
 
   // Can self-allot if any assigned project is not yet in today's allotments
-  const myProjects = await query(MY_PROJECTS, [empId])
+  const myProjects = await query(MY_PROJECTS, [empId, empId])
   const todayPids = new Set(todayItems.map(i => i.project_id))
   const canSelfAllot = myProjects.some(p => !todayPids.has(p.id))
 
@@ -564,12 +570,16 @@ async function myself(req) {
   if (!e) throw fail(400, 'Your login is not linked to an employee record.')
   return e
 }
-const MY_PROJECTS = `SELECT p.id, p.name, p.client_name FROM project_master p JOIN project_master_members pm ON pm.project_id = p.id
-  WHERE pm.employee_id = ? AND p.status = 'active' ORDER BY p.name`
+// A QA / tester (role is_qa) is a virtual member of every active project, so they get all active projects here.
+const MY_PROJECTS = `SELECT p.id, p.name, p.client_name FROM project_master p
+  WHERE p.status = 'active' AND (
+    EXISTS (SELECT 1 FROM project_master_members pm WHERE pm.project_id = p.id AND pm.employee_id = ?)
+    OR EXISTS (SELECT 1 FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.id = ? AND r.is_qa = 1)
+  ) ORDER BY p.name`
 
 r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) => {
   const me = await myself(req)
-  const all = await query(MY_PROJECTS, [me.id])
+  const all = await query(MY_PROJECTS, [me.id, me.id])
   // Filter out projects already self-allotted today
   const usedRows = all.length ? await query(
     `SELECT DISTINCT i.project_id FROM work_allotments a
@@ -599,7 +609,7 @@ const selfBody = z.object({
 r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   const b = selfBody.parse(req.body)
   const me = await myself(req)
-  const allowed = new Set((await query(MY_PROJECTS, [me.id])).map(p => p.id))
+  const allowed = new Set((await query(MY_PROJECTS, [me.id, me.id])).map(p => p.id))
   if (b.items.some(i => !allowed.has(i.project_id))) throw fail(403, 'You can allot yourself only projects assigned to you.')
   if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice.')
   // Check only specific projects, not all — allows multiple self-allotments per day for different projects

@@ -53,12 +53,19 @@ r.get('/', requirePerm('projects', 'view'), async (req, res) => {
   const [rows, clients, members, docs] = await Promise.all([
     query(`SELECT id, ${COLS.join(', ')}, created_at, updated_at FROM project_master ${activeOnly ? "WHERE status = 'active'" : ''} ORDER BY name`),
     query('SELECT pc.project_id, u.email FROM project_clients pc JOIN users u ON u.id = pc.user_id ORDER BY u.email'),
-    query(`SELECT pm.project_id, e.id, e.name, e.photo, e.emp_no, e.email, r.name AS role_name
-             FROM project_master_members pm JOIN employees e ON e.id = pm.employee_id LEFT JOIN roles r ON r.id = e.role_id ORDER BY e.name`),
+    // QA / testers are virtual members of every active project (never stored as rows), so they show on each team.
+    query(`SELECT project_id, id, name, photo, emp_no, email, role_name, is_qa FROM (
+             SELECT pm.project_id, e.id, e.name, e.photo, e.emp_no, e.email, r.name AS role_name, r.is_qa
+               FROM project_master_members pm JOIN employees e ON e.id = pm.employee_id LEFT JOIN roles r ON r.id = e.role_id
+             UNION
+             SELECT p.id AS project_id, e.id, e.name, e.photo, e.emp_no, e.email, r.name AS role_name, r.is_qa
+               FROM project_master p JOIN roles r ON r.is_qa = 1 JOIN employees e ON e.role_id = r.id
+              WHERE p.status = 'active' AND e.status NOT IN ('resigned','terminated','inactive')
+           ) m ORDER BY name`),
     query('SELECT * FROM project_documents ORDER BY id'),
   ])
   const cBy = group(clients, c => c.email), dBy = group(docs, docOut)
-  const mBy = group(members, m => ({ id: m.id, name: m.name, photo: m.photo, emp_no: m.emp_no, email: m.email, role_name: m.role_name }))
+  const mBy = group(members, m => ({ id: m.id, name: m.name, photo: m.photo, emp_no: m.emp_no, email: m.email, role_name: m.role_name, is_qa: m.is_qa }))
   res.json({ projects: rows.map(p => ({ ...p, client_emails: cBy.get(p.id) || [], members: mBy.get(p.id) || [], documents: dBy.get(p.id) || [] })) })
 })
 
@@ -144,7 +151,9 @@ r.post('/:id/resend-client-pins', requirePerm('projects', 'edit'), async (req, r
 // Employees assigned to the project.
 r.put('/:id/members', requirePerm('projects', 'edit'), async (req, res) => {
   const { employee_ids } = z.object({ employee_ids: z.array(z.coerce.number().int().positive()).max(500) }).parse(req.body)
-  const ids = [...new Set(employee_ids)]
+  // QA / testers are virtual members of every project — never store them as explicit rows (no assignment email, nothing to unassign).
+  const qaIds = new Set((await query('SELECT e.id FROM employees e JOIN roles r ON r.id = e.role_id WHERE r.is_qa = 1')).map(r => r.id))
+  const ids = [...new Set(employee_ids)].filter(id => !qaIds.has(id))
   const before = new Set((await query('SELECT employee_id FROM project_master_members WHERE project_id = ?', [req.params.id])).map(m => m.employee_id))
   await transaction(async tx => {
     const [p] = await tx.query('SELECT id FROM project_master WHERE id = ?', [req.params.id])

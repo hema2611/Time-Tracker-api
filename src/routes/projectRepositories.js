@@ -17,27 +17,29 @@ const schema = z.object({
 
 // Admins see every project; everyone else only the projects they are assigned to (Projects → assign employees).
 const isAdmin = req => req.user?.role === 'admin'
+// Admins see every project; QA / testers are virtual members of all of them, so they do too. Everyone else: only projects they are assigned to.
+const canAll = req => isAdmin(req) || !!req.user?.is_qa
 const MINE = 'EXISTS (SELECT 1 FROM project_master_members pm JOIN employees e ON e.id = pm.employee_id WHERE pm.project_id = p.id AND e.user_id = ?)'
 async function assertProject(id, req) {
-  const [p] = await query(`SELECT p.id FROM project_master p WHERE p.id = ?${isAdmin(req) ? '' : ` AND ${MINE}`}`, isAdmin(req) ? [id] : [id, req.user.id])
+  const [p] = await query(`SELECT p.id FROM project_master p WHERE p.id = ?${canAll(req) ? '' : ` AND ${MINE}`}`, canAll(req) ? [id] : [id, req.user.id])
   if (!p) throw Object.assign(new Error('That project is not assigned to you.'), { status: 400 })
 }
 async function assertLink(id, req) {
-  if (isAdmin(req)) return
+  if (canAll(req)) return
   const [x] = await query(`SELECT 1 FROM project_repositories pr JOIN project_master p ON p.id = pr.project_id WHERE pr.id = ? AND ${MINE}`, [id, req.user.id])
   if (!x) throw Object.assign(new Error('Link not found.'), { status: 404 })
 }
 
 // Projects to pick from (so this screen works without access to the Projects master).
 r.get('/projects', requirePerm('project_repository', 'view'), async (req, res) => {
-  res.json({ projects: await query(`SELECT p.id, p.name, p.client_name, p.status FROM project_master p ${isAdmin(req) ? '' : `WHERE ${MINE}`} ORDER BY p.status = 'active' DESC, p.name`, isAdmin(req) ? [] : [req.user.id]) })
+  res.json({ projects: await query(`SELECT p.id, p.name, p.client_name, p.status FROM project_master p ${canAll(req) ? '' : `WHERE ${MINE}`} ORDER BY p.status = 'active' DESC, p.name`, canAll(req) ? [] : [req.user.id]) })
 })
 
 r.get('/', requirePerm('project_repository', 'view'), async (req, res) => {
   const pid = Number(req.query.project_id)
   const where = [], args = []
   if (pid) { where.push('pr.project_id = ?'); args.push(pid) }
-  if (!isAdmin(req)) { where.push(MINE); args.push(req.user.id) }
+  if (!canAll(req)) { where.push(MINE); args.push(req.user.id) }
   const rows = await query(
     `SELECT pr.id, pr.project_id, pr.drive_link, pr.description, pr.created_at, pr.updated_at,
             p.name AS project_name, p.client_name, u.name AS created_by_name
