@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { query, audit } from '../db.js'
 import { isPin, setPin, mailPin } from '../pin.js'
 import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth } from '../middleware/auth.js'
+import { isProtectedUser } from '../protected.js'
 
 const r = Router()
 const db = { query }
@@ -82,6 +83,12 @@ r.post('/forgot', forgotLimit, async (req, res) => {
   const [user] = await query("SELECT id, name, email, role, status FROM users WHERE email = ?", [email])
   if (!user || user.status !== 'active') {
     await audit(db, req, 'password_reset_requested_unknown', 'user', user?.id ?? null, { email })
+    return done()
+  }
+  // Locked admin logins cannot have their PIN reset through the portal. Answer the same as
+  // any other request (no hint that this account is special), but change nothing.
+  if (await isProtectedUser(query, user.id)) {
+    await audit(db, req, 'pin_reset_blocked_locked', 'user', user.id, {})
     return done()
   }
   const [recent] = await query('SELECT id FROM password_resets WHERE user_id = ? AND created_at > UTC_TIMESTAMP() - INTERVAL 2 MINUTE', [user.id])
