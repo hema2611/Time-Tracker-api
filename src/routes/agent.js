@@ -49,10 +49,15 @@ r.post('/pair', pairLimit, async (req, res) => {
     // Each PIN belongs to one employee; look them up by it, then check it against the stored hash.
     ;[user] = await query(
       "SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin = ? AND u.role <> 'client'", [b.pin])
-    ok = user?.password_hash && user.status === 'active' && await bcrypt.compare(b.pin, user.password_hash)
+    ok = user?.password_hash && await bcrypt.compare(b.pin, user.password_hash)
     if (!ok) {
       await audit(db, req, 'agent_pair_failed', 'user', user?.id ?? null, { device: b.deviceName })
       return res.status(401).json({ error: 'That PIN is not right.' })
+    }
+    // The PIN is right but the account is switched off: say so plainly instead of blaming the PIN.
+    if (user.status !== 'active') {
+      await audit(db, req, 'agent_pair_refused', 'user', user.id, { reason: 'deactivated', device: b.deviceName })
+      return res.status(403).json({ error: 'Your account is deactivated. Please contact your admin.' })
     }
   } else if (b.email && b.password) {
     ;[user] = await query('SELECT * FROM users WHERE email = ?', [b.email])

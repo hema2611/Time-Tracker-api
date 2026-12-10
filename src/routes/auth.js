@@ -22,12 +22,17 @@ r.post('/login', async (req, res) => {
   if (!isPin(password)) return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
   const [user] = await query(
     `SELECT u.*, (SELECT COALESCE(r.is_qa, 0) FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = u.id LIMIT 1) AS is_qa
-       FROM users u WHERE u.login_pin = ? AND u.status = 'active'`, [password])
+       FROM users u WHERE u.login_pin = ?`, [password])
   // The readable copy finds the person; the hashed one must agree.
   const ok = user?.password_hash && await bcrypt.compare(password, user.password_hash)
   if (!ok) {
     await audit(db, req, 'login_failed', 'user', null, {})
     return res.status(401).json({ error: 'That PIN is not right.' })
+  }
+  // The PIN is right but the account is switched off: say so plainly instead of blaming the PIN.
+  if (user.status !== 'active') {
+    await audit(db, req, 'login_deactivated', 'user', user.id, {})
+    return res.status(403).json({ error: 'Your account is deactivated. Please contact your admin.' })
   }
   // A fresh session id for this sign-in replaces any previous one, so the user's other
   // device (if any) is signed out at once: only one live device per user at a time.
