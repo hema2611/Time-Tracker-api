@@ -14,6 +14,7 @@ import config from '../config.js'
 import { requirePerm } from '../middleware/permissions.js'
 import { setPin, mailPin } from '../pin.js'
 import { saveUpload } from '../storage.js'
+import { assertUnlocked, isProtectedUser, LOCK_MSG } from '../protected.js'
 
 const r = Router()
 
@@ -121,6 +122,7 @@ r.get('/me', async (req, res) => {
   res.json({ profile: row || null })
 })
 r.put('/me', async (req, res) => {
+  if (await isProtectedUser(query, req.user.id)) return res.status(403).json({ error: LOCK_MSG })
   const [emp] = await query('SELECT * FROM employees WHERE user_id = ?', [req.user.id])
   if (!emp) return res.status(404).json({ error: 'No employee record is linked to your login.' })
   // The locked fields come from the record, so the same rules as the admin's form apply to the rest.
@@ -195,6 +197,8 @@ async function syncLogin(db, req, empId, body) {
   }
   if (!!body.email !== !!body.access_role) throw fail(400, 'For a login, give both an email and an access role (or neither).')
   const [emp] = await db.query('SELECT user_id FROM employees WHERE id = ?', [empId])
+  // A locked admin login can never be renamed, demoted, deactivated or re-linked through the master.
+  await assertUnlocked(db.query, emp?.user_id)
   if (!body.email) {
     // No login wanted: close an existing one rather than delete it (attendance history stays).
     if (emp?.user_id) await db.query("UPDATE users SET status = 'deactivated' WHERE id = ?", [emp.user_id])
@@ -208,6 +212,8 @@ async function syncLogin(db, req, empId, body) {
     // An existing login with this email is linked instead of making a second one.
     const [existing] = await db.query('SELECT id, role FROM users WHERE email = ?', [body.email])
     if (existing?.role === 'client') throw fail(409, 'This email belongs to a client login.')
+    // Can't pull a locked admin login into an employee record (which would then edit it).
+    if (existing) await assertUnlocked(db.query, existing.id)
     if (existing) {
       const [taken] = await db.query('SELECT id FROM employees WHERE user_id = ? AND id <> ?', [existing.id, empId])
       if (taken) throw fail(409, 'This email is already linked to another employee.')
@@ -288,6 +294,7 @@ for (const [path, status, action] of [['deactivate', 'inactive', 'deactivated'],
   r.post(`/:id/${path}`, requirePerm('employees', 'edit'), async (req, res) => {
     const [emp] = await query('SELECT id, user_id, status FROM employees WHERE id = ?', [req.params.id])
     if (!emp) return res.status(404).json({ error: 'Employee not found.' })
+    if (emp.user_id && await isProtectedUser(query, emp.user_id)) return res.status(403).json({ error: LOCK_MSG })
     if (action === 'deactivated' && emp.user_id && emp.user_id === req.user.id) return res.status(400).json({ error: 'You cannot deactivate your own profile.' })
     if (emp.status === status) return res.json({ ok: true, status })
     await transaction(async db => {
