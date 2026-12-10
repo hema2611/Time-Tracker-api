@@ -23,9 +23,9 @@ const r = Router()
 
 export const TYPES = ['bug', 'change', 'feature', 'improvement', 'task', 'new_work']
 export const PRIORITIES = ['low', 'medium', 'high', 'critical']
-export const STATUSES = ['open', 'in_progress', 'in_testing', 'completed', 'closed']
+export const STATUSES = ['open', 'in_progress', 'dev_completed', 'in_testing', 'completed', 'closed']
 export const REPORTERS = ['client', 'internal_testing', 'internal_team']
-const LABEL = { open: 'Open', in_progress: 'In Progress', in_testing: 'In Testing', completed: 'Completed', closed: 'Closed' }
+const LABEL = { open: 'Open', in_progress: 'In Progress', dev_completed: 'Dev Completed', in_testing: 'In Testing', completed: 'Completed', closed: 'Closed' }
 const DONE = "('completed','closed')"
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
@@ -353,8 +353,10 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   for (const c of countRows) counts[c.status] = Number(c.n)
 
   const w2 = [...where], p2 = [...params]
-  // Clients see In Progress and In Testing as one "In Progress".
-  if (isClient(req) && q.status === 'in_progress') w2.push("t.status IN ('in_progress','in_testing')")
+  // Clients don't see internal stages: everything still being worked (open / in progress / in testing)
+  // is one "Open" group; "completed" is their To-review list; "closed" is history.
+  if (isClient(req) && q.status === 'open') w2.push("t.status IN ('open','in_progress','dev_completed','in_testing')")
+  else if (isClient(req) && q.status === 'in_progress') w2.push("t.status IN ('in_progress','dev_completed','in_testing')")
   else if (STATUSES.includes(q.status)) { w2.push('t.status = ?'); p2.push(q.status) }
   // Pages: limit 10 / 25 / 50 / 100 (default 25).
   const limit = [10, 25, 50, 100].includes(Number(q.limit)) ? Number(q.limit) : 25
@@ -591,19 +593,34 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 
 // Status (editors, assignees, or whoever raised it).
 r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
-  const { status } = z.object({ status: z.enum(STATUSES) }).parse(req.body)
+  // An optional note travels with the change — the testing team uses it to say why a ticket is sent back.
+  const { status, note } = z.object({ status: z.enum(STATUSES), note: z.string().trim().max(2000).optional() }).parse(req.body)
   const t = await getTicket(req.params.id, req)
-  // Closing (and anything about a closed ticket) is for admins and clients only; clients can only close.
+  // Closing a ticket: a client-raised ticket is closed by the client (or an admin); an internal
+  // ticket (not raised by a client) is closed by the testing team or an admin. Clients can only close.
+  const qaCanClose = isQa(req) && t.source !== 'client'
   if (isClient(req) && status !== 'closed') throw fail(403, 'Clients can close a ticket; other status changes are made by our team.')
   if (isClient(req) && status === 'closed' && t.status !== 'completed') throw fail(400, 'You can close a ticket only once it is marked completed.')
-  if (!isAdmin(req) && !isClient(req) && (status === 'closed' || t.status === 'closed')) throw fail(403, 'Only an admin or the client can close a ticket, and only an admin can reopen it.')
+  if (!isAdmin(req) && !isClient(req) && !qaCanClose && (status === 'closed' || t.status === 'closed')) throw fail(403, 'Only an admin, the client, or the testing team (internal tickets only) can close a ticket.')
   if (!isClient(req) && !isQa(req) && !perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
+  // Developer (an assignee/raiser who isn't the testing team, an admin or an editor) follows the strict
+  // pipeline: they can work it, mark it developer-completed, and hand it to testing — but can't mark it
+  // fully completed (only the testing team does) and can't skip testing.
+  const devOnly = !isClient(req) && !isQa(req) && !isAdmin(req) && !perms(req).edit
+  if (devOnly) {
+    if (!['in_progress', 'dev_completed', 'in_testing'].includes(status))
+      throw fail(403, 'You can mark a ticket developer-completed and move it to testing; the testing team marks it completed and the client closes it.')
+    if (status === 'in_testing' && t.status !== 'dev_completed')
+      throw fail(409, 'Mark the ticket completed first, then move it to testing.')
+  }
   if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
   let stopped = 0
   await transaction(async tx => {
     await tx.query('UPDATE tickets SET status = ?, completed_at = ?, closed_at = ? WHERE id = ?',
       [status, status === 'completed' ? new Date() : status === 'closed' ? t.completed_at : null, status === 'closed' ? new Date() : null, t.id])
     await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status]} → ${LABEL[status]}`)
+    // The note (e.g. why the testing team sent it back) goes into the thread so the developer sees it.
+    if (note) await tx.query("INSERT INTO ticket_comments (ticket_id, user_id, body, source) VALUES (?, ?, ?, 'comment')", [t.id, req.user.id, note])
     // Any status change stops every running or paused timer on the ticket. Who still has one?
     const active = await tx.query(
       `SELECT DISTINCT ev.user_id FROM ticket_time_events ev
@@ -779,7 +796,11 @@ export async function runTicketTimer(req, ticketId, b, { scoped = true } = {}) {
   // Only the people assigned to the ticket run its timer (stop stays allowed so nobody is left with one running).
   if (b.action !== 'stop' && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
   if (t.approval === 'pending' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This “New work” ticket is waiting for an admin’s approval before work can start.')
-  if (['completed', 'closed'].includes(t.status) && (b.action === 'start' || b.action === 'resume')) throw fail(409, `This ticket is ${LABEL[t.status].toLowerCase()}. Move it back to another status to start a timer.`)
+  if ((b.action === 'start' || b.action === 'resume')) {
+    // Developer-completed or done tickets can't be timed; one in testing can be timed only by the testing team.
+    if (['dev_completed', 'completed', 'closed'].includes(t.status)) throw fail(409, `This ticket is ${LABEL[t.status].toLowerCase()}. Move it back to another status to start a timer.`)
+    if (t.status === 'in_testing' && !isQa(req)) throw fail(409, 'This ticket is with the testing team. You can’t track time on it until it comes back.')
+  }
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.user.id]) // one click at a time per person
     const s = await timerState(tx, t.id, req.user.id)

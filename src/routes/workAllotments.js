@@ -43,6 +43,45 @@ const assigned = (w, empId) => !w.assignees || w.assignees.includes(Number(empId
 // Who does the task, among the project's people.
 const doers = (w, emps) => emps.filter(e => assigned(w, e.id))
 
+// ---- Task status pipeline (allot_work_status), mirroring the ticket flow ----
+// Status is a property of the TASK (item_id + work_id), not of one person. A task is
+// internal work, so the testing team may close it outright (only client TICKETS wait for
+// the client). Legacy per-employee completion rows (allot_work_completions) are kept in
+// step so admin dashboards that read them stay correct.
+const DONE_STATUS = s => s === 'completed' || s === 'closed'
+
+async function setTaskStatus(db, { itemId, wid, status, reason = null, userId = null, tester = null, assignees = [] }) {
+  await db.query(
+    `INSERT INTO allot_work_status (item_id, work_id, status, returned_reason, moved_by, tested_by, completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE status = VALUES(status), returned_reason = VALUES(returned_reason),
+       moved_by = VALUES(moved_by), tested_by = COALESCE(VALUES(tested_by), tested_by),
+       completed_at = VALUES(completed_at)`,
+    [itemId, wid, status, reason, userId, tester, DONE_STATUS(status) ? new Date() : null])
+  // Keep the legacy completion table aligned with the pipeline.
+  if (DONE_STATUS(status)) {
+    for (const eid of assignees) await db.query('INSERT IGNORE INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [itemId, wid, eid])
+  } else {
+    await db.query('DELETE FROM allot_work_completions WHERE item_id = ? AND work_id = ?', [itemId, wid])
+  }
+}
+
+// Read the stored status for a set of items as a Map keyed "item_id:work_id".
+async function statusMap(itemIds) {
+  if (!itemIds.length) return new Map()
+  const rows = await query(
+    `SELECT s.item_id, s.work_id, s.status, s.returned_reason, s.tested_by, s.moved_by, s.moved_at, s.completed_at,
+            mu.name AS moved_by_name, tu.name AS tested_by_name
+       FROM allot_work_status s
+       LEFT JOIN users mu ON mu.id = s.moved_by
+       LEFT JOIN users tu ON tu.id = s.tested_by
+      WHERE s.item_id IN (${itemIds.map(() => '?').join(',')})`, itemIds)
+  const m = new Map()
+  for (const r of rows) m.set(`${r.item_id}:${r.work_id}`, r)
+  return m
+}
+const statusOf = (m, itemId, wid) => m.get(`${itemId}:${wid}`)?.status || 'not_started'
+
 // Serialize works for DB storage, ensuring each has a stable id
 function serializeWorks(arr) {
   return JSON.stringify(arr.map(w => {
@@ -238,8 +277,22 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   const [me] = await query('SELECT e.id FROM employees e WHERE e.user_id = ? LIMIT 1', [uid])
   if (!me) return res.json({ projects: [], overdue: [], tickets: [] })
   const empId = me.id
+  const todayStr = new Date(Date.now() + off * 60000).toISOString().slice(0, 10)
 
-  // Today's allotment items
+  // Scope filter: today (default), this week (Mon–Sun), this month, a custom from–to range, all, or overdue.
+  // Overdue (carried-over, past-due work) is its own filter and is always computed for its count badge.
+  const scope = ['today', 'week', 'month', 'custom', 'all', 'overdue'].includes(req.query.scope) ? req.query.scope : 'today'
+  const iso = s => (/^\d{4}-\d{2}-\d{2}$/.test(s || '') ? s : null)
+  const from = iso(req.query.from), to = iso(req.query.to)
+  let rangeWhere = `${LOCAL('a.created_at')} = ${TODAY}`, rangeParams = []
+  if (scope === 'week') rangeWhere = `${LOCAL('a.created_at')} BETWEEN DATE_SUB(${TODAY}, INTERVAL WEEKDAY(${TODAY}) DAY) AND DATE_ADD(DATE_SUB(${TODAY}, INTERVAL WEEKDAY(${TODAY}) DAY), INTERVAL 6 DAY)`
+  else if (scope === 'month') rangeWhere = `${LOCAL('a.created_at')} BETWEEN DATE_FORMAT(${TODAY}, '%Y-%m-01') AND LAST_DAY(${TODAY})`
+  else if (scope === 'custom') { rangeWhere = `${LOCAL('a.created_at')} BETWEEN ? AND ?`; rangeParams = [from || to || '1970-01-01', to || from || '2999-12-31'] }
+  else if (scope === 'all') rangeWhere = '1=1'
+  else if (scope === 'overdue') rangeWhere = '1=0' // no dated items; the overdue list is the content
+  const wantTickets = scope === 'today' || scope === 'all'
+
+  // Primary (dated) items for the selected scope
   const todayItems = await query(
     `SELECT a.id AS allotment_id, i.id AS item_id, i.project_id, i.works,
             p.name AS project_name, p.client_name, a.self_allotted,
@@ -248,10 +301,10 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
        JOIN work_allotment_items i ON i.allotment_id = a.id
        JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
        JOIN project_master p ON p.id = i.project_id
-      WHERE ${LOCAL('a.created_at')} = ${TODAY}
-      ORDER BY i.project_id, a.id`, [empId])
+      WHERE ${rangeWhere}
+      ORDER BY allotment_date DESC, i.project_id, a.id`, [empId, ...rangeParams])
 
-  // Past 7 days' items (to find uncompleted)
+  // Past items (to find carried-over, uncompleted work for the Overdue filter)
   const pastItems = await query(
     `SELECT a.id AS allotment_id, i.id AS item_id, i.project_id, i.works,
             p.name AS project_name, p.client_name,
@@ -260,7 +313,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
        JOIN work_allotment_items i ON i.allotment_id = a.id
        JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
        JOIN project_master p ON p.id = i.project_id
-      WHERE ${LOCAL('a.created_at')} BETWEEN DATE_SUB(${TODAY}, INTERVAL 7 DAY) AND DATE_SUB(${TODAY}, INTERVAL 1 DAY)
+      WHERE ${LOCAL('a.created_at')} BETWEEN DATE_SUB(${TODAY}, INTERVAL 60 DAY) AND DATE_SUB(${TODAY}, INTERVAL 1 DAY)
       ORDER BY allotment_date DESC, i.project_id`, [empId])
 
   const allItemIds = [...todayItems, ...pastItems].map(i => i.item_id)
@@ -271,6 +324,16 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     `SELECT item_id, work_id FROM allot_work_completions WHERE employee_id = ? AND item_id IN (${allItemIds.map(() => '?').join(',')})`,
     [empId, ...allItemIds]) : []
   const completedSet = new Set(completions.map(c => `${c.item_id}:${c.work_id}`))
+  // Pipeline status for every relevant task (not_started/in_progress/in_testing/returned/completed/closed).
+  const statuses = await statusMap(allItemIds)
+  const stat = (itemId, wid) => {
+    const s = statuses.get(`${itemId}:${wid}`)
+    return {
+      status: s?.status || 'not_started',
+      returned_reason: s?.returned_reason || null,
+      tested_by_name: s?.tested_by_name || null,
+    }
+  }
 
   // Task-level timer state and seconds (today + overdue allotments)
   const todayAllotIds = [...new Set(todayItems.map(i => i.allotment_id))]
@@ -324,8 +387,8 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     for (const r of [...taskSecs, ...tixSecs]) projSeconds.set(r.project_id, (projSeconds.get(r.project_id) || 0) + Number(r.secs))
   }
 
-  // Open tickets assigned to this user
-  const tickets = await query(
+  // Open tickets assigned to this user (ongoing, not dated — only shown on the Today / All scopes)
+  const tickets = wantTickets ? await query(
     `SELECT t.id, t.ticket_no, t.title, t.project_id, t.status, t.priority, t.type,
             p.name AS project_name, p.client_name
        FROM tickets t
@@ -333,7 +396,7 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
        JOIN employees e2 ON e2.id = ta.employee_id AND e2.user_id = ?
        JOIN project_master p ON p.id = t.project_id
       WHERE t.status NOT IN ('completed', 'closed')
-      ORDER BY t.project_id, t.id DESC`, [uid])
+      ORDER BY t.project_id, t.id DESC`, [uid]) : []
 
   // Ticket timer states and seconds
   let ticketTimers = new Map(), ticketSecs = new Map()
@@ -355,19 +418,22 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
 
   // Build today projects
   const projects = todayItems.map(it => {
-    const works = normalizeWorks(it.works).filter(w => assigned(w, empId)).map(w => ({
-      ...w,
-      completed: completedSet.has(`${it.item_id}:${w.id}`),
-      seconds: taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0,
-      timer: taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false },
-    }))
+    const works = normalizeWorks(it.works).filter(w => assigned(w, empId)).map(w => {
+      const st = stat(it.item_id, w.id)
+      const seconds = taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0
+      const timer = taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false }
+      // A task with a live/paused timer or logged time is really in progress, even if its status
+      // row was never written (e.g. a timer started before the status pipeline existed).
+      const status = st.status === 'not_started' && (timer.state !== 'idle' || seconds > 0) ? 'in_progress' : st.status
+      return { ...w, ...st, status, completed: status === 'completed' || status === 'closed', seconds, timer }
+    })
     const projectTickets = tickets.filter(t => t.project_id === it.project_id).map(t => ({
       ...t, timer_state: ticketTimers.get(t.id) || 'idle', seconds: ticketSecs.get(t.id) || 0,
     }))
     return {
       project_id: it.project_id, project_name: it.project_name, client_name: it.client_name,
       allotment_id: it.allotment_id, item_id: it.item_id,
-      allotment_date: it.allotment_date, is_today: true, self_allotted: !!it.self_allotted,
+      allotment_date: it.allotment_date, is_today: it.allotment_date === todayStr, self_allotted: !!it.self_allotted,
       eod_submitted: eodSet.has(`${it.allotment_id}:${it.project_id}`),
       project_seconds: projSeconds.get(it.project_id) || 0,
       works: works.map(w => ({ ...w, self_added: w.by === empId })), tickets: projectTickets,
@@ -376,9 +442,12 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
 
   // Build overdue (past uncompleted works)
   const overdue = []
+  const ACTIVE = new Set(['not_started', 'in_progress', 'returned'])
   for (const it of pastItems) {
+    // Overdue = carried-over work still needing attention: skip anything completed, or already in the
+    // pipeline (developer-completed / in testing) — that's not the developer's to pick up.
     const incompleteWorks = normalizeWorks(it.works)
-      .filter(w => assigned(w, empId) && !completedSet.has(`${it.item_id}:${w.id}`))
+      .filter(w => assigned(w, empId) && !completedSet.has(`${it.item_id}:${w.id}`) && ACTIVE.has(stat(it.item_id, w.id).status))
     if (!incompleteWorks.length) continue
     // Skip if the same project is already in today's list
     const inToday = projects.some(p => p.project_id === it.project_id)
@@ -386,12 +455,13 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
       project_id: it.project_id, project_name: it.project_name, client_name: it.client_name,
       allotment_id: it.allotment_id, item_id: it.item_id,
       allotment_date: it.allotment_date, in_today: inToday, project_seconds: projSeconds.get(it.project_id) || 0,
-      works: incompleteWorks.map(w => ({
-        ...w,
-        completed: false,
-        seconds: taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0,
-        timer: taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false },
-      })),
+      works: incompleteWorks.map(w => {
+        const st = stat(it.item_id, w.id)
+        const seconds = taskSeconds.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || 0
+        const timer = taskTimers.get(`${it.allotment_id}:${it.project_id}:${w.id}`) || { state: 'idle', auto_paused: false }
+        const status = st.status === 'not_started' && (timer.state !== 'idle' || seconds > 0) ? 'in_progress' : st.status
+        return { ...w, ...st, status, completed: false, seconds, timer }
+      }),
     })
   }
 
@@ -406,7 +476,13 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   const todayPids = new Set(todayItems.map(i => i.project_id))
   const canSelfAllot = myProjects.some(p => !todayPids.has(p.id))
 
-  res.json({ projects, overdue, orphan_tickets: orphanTickets, can_self_allot: canSelfAllot })
+  // Status-tab counts for what this scope actually shows (overdue scope counts its own list).
+  const counts = { not_started: 0, in_progress: 0, dev_completed: 0, in_testing: 0, returned: 0, completed: 0 }
+  const shown = scope === 'overdue' ? overdue : projects
+  for (const p of shown) for (const w of p.works) counts[w.status] = (counts[w.status] || 0) + 1
+
+  const overdueCount = overdue.reduce((n, it) => n + it.works.length, 0)
+  res.json({ projects, overdue, orphan_tickets: orphanTickets, can_self_allot: canSelfAllot, status_counts: counts, scope, overdue_count: overdueCount })
 })
 
 // ---- Save helpers ----
@@ -502,7 +578,8 @@ r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) =
       WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY}`, [me.id]) : []
   const usedPids = new Set(usedRows.map(r => r.project_id))
   const remaining = all.filter(p => !usedPids.has(p.id))
-  res.json({ department_id: me.department_id, department_label: me.department_name || null, projects: remaining })
+  // any_assigned lets the form tell "you have no projects" apart from "all already added today".
+  res.json({ department_id: me.department_id, department_label: me.department_name || null, projects: remaining, any_assigned: all.length > 0 })
 })
 
 const selfWork = z.object({
@@ -653,7 +730,7 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
 
   // Verify work_id exists in this item's works
   const [itemRow] = await query(
-    'SELECT i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
+    'SELECT i.id AS item_id, i.works FROM work_allotment_items i WHERE i.allotment_id = ? AND i.project_id = ?', [a.aid, a.pid])
   if (!itemRow) throw fail(404, 'Item not found.')
   const works = normalizeWorks(itemRow.works)
   const [meT] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
@@ -663,10 +740,22 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
     const s = await allotState(tx, a.aid, a.pid, uid, wid)
+    // A task that's developer-completed or done can't be timed; one in testing can be timed only by the
+    // testing team (their testing timer). This stops a stopped timer from being re-started after the task moves on.
+    if (action === 'start' || action === 'resume') {
+      const [cs] = await tx.query('SELECT status FROM allot_work_status WHERE item_id = ? AND work_id = ?', [itemRow.item_id, wid])
+      const cst = cs?.status || 'not_started'
+      if (['dev_completed', 'completed', 'closed'].includes(cst)) throw fail(409, 'This task is already completed. Reopen it to track time again.')
+      if (cst === 'in_testing' && !isQaUser(req)) throw fail(409, 'This task is with the testing team. You can’t track time on it until it comes back.')
+    }
     const open = async () => {
       // Starting a task auto-switches: stop whatever else (ticket or another task/project) is running first.
       await stopAllTimers(tx, uid, 'Stopped automatically: switched to another task')
       await tx.query('INSERT INTO allot_time_logs (allotment_id, project_id, user_id, work_id, started_at) VALUES (?, ?, ?, ?, NOW())', [a.aid, a.pid, uid, wid])
+      // Picking a task up moves it to In Progress (unless it's already past that — in testing/done).
+      const [cur] = await tx.query('SELECT status FROM allot_work_status WHERE item_id = ? AND work_id = ?', [itemRow.item_id, wid])
+      if (!cur || cur.status === 'not_started' || cur.status === 'returned')
+        await setTaskStatus(tx, { itemId: itemRow.item_id, wid, status: 'in_progress', userId: uid })
     }
     const close = () => closeOpen(tx, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [a.aid, a.pid, uid, wid])
     if (action === 'start') { if (s.state !== 'idle') throw fail(409, s.state === 'running' ? 'Timer already running.' : 'Timer paused. Resume it instead.'); await open() }
@@ -701,12 +790,8 @@ r.post('/:aid/projects/:pid/tasks/:wid/complete', requirePerm('work_allotment', 
     await query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'stop', 'Stopped: task completed')", [a.aid, a.pid, uid, wid])
   }
 
-  try {
-    await query('INSERT INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [itemRow.item_id, wid, me.id])
-  } catch (e) {
-    if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'Task is already marked complete.')
-    throw e
-  }
+  // Direct completion (internal task, no testing step). Moves the task to Completed for everyone.
+  await setTaskStatus({ query }, { itemId: itemRow.item_id, wid, status: 'completed', userId: uid, assignees: [me.id] })
   res.json({ ok: true })
 })
 
@@ -721,7 +806,8 @@ r.delete('/:aid/projects/:pid/tasks/:wid/complete', requirePerm('work_allotment'
       WHERE i.allotment_id = ? AND i.project_id = ? LIMIT 1`, [uid, aid, pid])
   if (!itemRow) throw fail(404, 'Item not found.')
   const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
-  await query('DELETE FROM allot_work_completions WHERE item_id = ? AND work_id = ? AND employee_id = ?', [itemRow.item_id, wid, me.id])
+  // Reopen: back to In Progress (clears completion rows via setTaskStatus).
+  await setTaskStatus({ query }, { itemId: itemRow.item_id, wid, status: 'in_progress', userId: uid })
   res.json({ ok: true })
 })
 
@@ -749,13 +835,125 @@ r.post('/items/:iid/tasks/:wid/complete', requirePerm('work_allotment', 'view'),
     await closeOpen({ query }, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [o.allotment_id, o.project_id, uid, wid])
     await query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'stop', 'Stopped: task completed')", [o.allotment_id, o.project_id, uid, wid])
   }
-  try {
-    await query('INSERT INTO allot_work_completions (item_id, work_id, employee_id) VALUES (?, ?, ?)', [iid, wid, me.id])
-  } catch (e) {
-    if (e.code === 'ER_DUP_ENTRY') throw fail(409, 'Already complete.')
-    throw e
-  }
+  await setTaskStatus({ query }, { itemId: iid, wid, status: 'completed', userId: uid, assignees: [me.id] })
   res.json({ ok: true })
+})
+
+// ---- Task status transitions (the testing pipeline) ----
+// One endpoint, keyed by item_id + work_id so it works for today's and carried-over tasks.
+//   developer (an assignee): to_testing | complete | reopen
+//   testing team (is_qa):    qa_complete | qa_return (reason) | qa_close
+const isQaUser = req => !!req.user?.is_qa
+
+// Load the task, its item and effective assignees; returns null if the work_id is unknown.
+async function loadTask(itemId) {
+  const [item] = await query(
+    `SELECT i.id AS item_id, i.allotment_id, i.project_id, i.works FROM work_allotment_items i WHERE i.id = ?`, [itemId])
+  if (!item) return null
+  const members = (await query('SELECT employee_id FROM work_allotment_members WHERE item_id = ?', [itemId])).map(m => m.employee_id)
+  return { item, members, works: normalizeWorks(item.works) }
+}
+
+r.post('/items/:iid/tasks/:wid/status', requirePerm('work_allotment', 'view'), async (req, res) => {
+  const { action, reason } = z.object({
+    action: z.enum(['to_testing', 'complete', 'reopen', 'qa_complete', 'qa_return', 'qa_close']),
+    reason: z.string().trim().max(2000).optional(),
+  }).parse(req.body)
+  const iid = Number(req.params.iid)
+  const wid = req.params.wid
+  const uid = req.user.id
+
+  const ctx = await loadTask(iid)
+  if (!ctx) throw fail(404, 'Item not found.')
+  const task = ctx.works.find(w => w.id === wid)
+  if (!task) throw fail(404, 'Task not found.')
+  const effAssignees = task.assignees && task.assignees.length ? task.assignees : ctx.members
+  const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
+  const amAssignee = me && effAssignees.includes(me.id)
+
+  const [cur] = await query('SELECT status FROM allot_work_status WHERE item_id = ? AND work_id = ?', [iid, wid])
+  const from = cur?.status || 'not_started'
+
+  const qa = isQaUser(req)
+  const devActions = ['to_testing', 'complete', 'reopen']
+  if (devActions.includes(action) && !amAssignee && !perms(req).edit)
+    throw fail(403, 'This task is not given to you.')
+  if (action.startsWith('qa_') && !qa) throw fail(403, 'Only the testing team can do that.')
+
+  // Stop any running/paused timer on this task across the item's allotment before the status moves.
+  async function stopTimers(tx) {
+    const open = await tx.query(
+      `SELECT DISTINCT l.allotment_id, l.project_id, l.user_id FROM allot_time_logs l
+        WHERE l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND l.ended_at IS NULL`,
+      [ctx.item.allotment_id, ctx.item.project_id, wid])
+    for (const o of open) {
+      await closeOpen(tx, 'allotment_id = ? AND project_id = ? AND user_id = ? AND work_id = ?', [o.allotment_id, o.project_id, o.user_id, wid])
+      await tx.query("INSERT INTO allot_time_events (allotment_id, project_id, user_id, work_id, action, note) VALUES (?, ?, ?, ?, 'stop', 'Stopped: task status changed')", [o.allotment_id, o.project_id, o.user_id, wid])
+    }
+  }
+
+  await transaction(async tx => {
+    if (action === 'complete') {
+      // Developer marks their own work done. This is NOT the final completion — it still
+      // must go to testing. It can't be reached from testing/completed/closed.
+      if (!['not_started', 'in_progress', 'returned'].includes(from)) throw fail(409, 'Only a task you are working on can be marked completed.')
+      await stopTimers(tx)
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'dev_completed', userId: uid })
+    } else if (action === 'to_testing') {
+      // Strict order: a task must be developer-completed before it can be sent to testing.
+      if (from !== 'dev_completed') throw fail(409, 'Mark the task completed first, then move it to testing.')
+      await stopTimers(tx)
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'in_testing', userId: uid })
+    } else if (action === 'reopen') {
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'in_progress', userId: uid })
+    } else if (action === 'qa_complete') {
+      if (from !== 'in_testing') throw fail(409, 'Only a task in testing can be marked completed by the testing team.')
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'completed', userId: uid, tester: uid, assignees: effAssignees })
+    } else if (action === 'qa_return') {
+      if (from !== 'in_testing') throw fail(409, 'Only a task in testing can be returned.')
+      if (!reason) throw fail(400, 'Add a reason so the developer knows what to fix.')
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'returned', reason, userId: uid, tester: uid })
+    } else if (action === 'qa_close') {
+      if (!['in_testing', 'completed'].includes(from)) throw fail(409, 'Only a task in testing or completed can be closed.')
+      await stopTimers(tx)
+      await setTaskStatus(tx, { itemId: iid, wid, status: 'closed', userId: uid, tester: uid, assignees: effAssignees })
+    }
+  })
+  res.json({ ok: true, status: from })
+})
+
+// ---- Testing team queue: tasks across all projects currently in the pipeline ----
+r.get('/testing-queue', requirePerm('work_allotment', 'view'), async (req, res) => {
+  if (!isQaUser(req)) throw fail(403, 'Only the testing team can see the testing queue.')
+  const rows = await query(
+    `SELECT s.item_id, s.work_id, s.status, s.returned_reason, s.moved_at, s.completed_at,
+            i.allotment_id, i.project_id, i.works, p.name AS project_name, p.client_name,
+            mu.name AS moved_by_name
+       FROM allot_work_status s
+       JOIN work_allotment_items i ON i.id = s.item_id
+       JOIN project_master p ON p.id = i.project_id
+       LEFT JOIN users mu ON mu.id = s.moved_by
+      WHERE s.status IN ('in_testing', 'returned', 'completed')
+      ORDER BY s.moved_at DESC`)
+  // Which of these this tester has a running timer on ("testing now").
+  const open = new Set((await query(
+    `SELECT DISTINCT i.id AS item_id, l.work_id FROM allot_time_logs l
+       JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+      WHERE l.user_id = ? AND l.work_id IS NOT NULL AND l.ended_at IS NULL`, [req.user.id]))
+    .map(o => `${o.item_id}:${o.work_id}`))
+  const tasks = rows.map(r => {
+    const w = normalizeWorks(r.works).find(x => x.id === r.work_id)
+    return {
+      kind: 'task', item_id: r.item_id, work_id: r.work_id, allotment_id: r.allotment_id, project_id: r.project_id,
+      project_name: r.project_name, client_name: r.client_name,
+      text: w?.text || '(task)', priority: w?.priority || null,
+      status: r.status, returned_reason: r.returned_reason, moved_by_name: r.moved_by_name, moved_at: r.moved_at,
+      testing_now: open.has(`${r.item_id}:${r.work_id}`),
+    }
+  }).filter(t => t.text !== '(task)' || true)
+  const counts = { in_testing: 0, returned: 0, completed: 0 }
+  for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1
+  res.json({ tasks, counts })
 })
 
 // ---- Project-level timer (backward compat) ----

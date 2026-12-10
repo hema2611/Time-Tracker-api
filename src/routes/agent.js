@@ -322,7 +322,12 @@ const myProjectsToday = uid => query(
 
 async function myTasks(row) {
   const done = new Set((await query('SELECT work_id FROM allot_work_completions WHERE item_id = ? AND employee_id = ?', [row.iid, row.emp])).map(d => d.work_id))
-  return normalizeWorks(row.works).filter(w => w.text && assigned(w, row.emp) && !done.has(w.id))
+  // Developer-completed, in testing, completed or closed tasks are no longer "work to do": the agent must
+  // not list them (so they can't be started) or keep tracking them.
+  const parked = new Set((await query(
+    "SELECT work_id FROM allot_work_status WHERE item_id = ? AND status IN ('dev_completed','in_testing','completed','closed')", [row.iid]
+  )).map(s => s.work_id))
+  return normalizeWorks(row.works).filter(w => w.text && assigned(w, row.emp) && !done.has(w.id) && !parked.has(w.id))
 }
 
 r.get('/my-projects', requireDevice, async (req, res) => {

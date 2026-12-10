@@ -23,7 +23,7 @@ r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView
   if (activeOnly) where.push("r.status = 'active'")
   if (Number(req.query.department_id)) { where.push('r.department_id = ?'); args.push(Number(req.query.department_id)) }
   const rows = await query(
-    `SELECT r.id, r.name, r.department_id, d.name AS department_name, r.is_qa, r.status, r.created_at, r.updated_at
+    `SELECT r.id, r.name, r.department_id, d.name AS department_name, r.is_qa, r.is_system, r.status, r.created_at, r.updated_at
        FROM roles r LEFT JOIN departments d ON d.id = r.department_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY d.name, r.name`, args)
   res.json({ roles: rows })
@@ -32,7 +32,8 @@ r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView
 r.post('/', requirePerm('roles', 'create'), async (req, res) => {
   const body = roleSchema.parse(req.body)
   try {
-    const { insertId } = await query('INSERT INTO roles (department_id, name, is_qa, status) VALUES (?, ?, ?, ?)', [body.department_id, body.name, body.is_qa, body.status])
+    // A QA role carries the testing-team rule, so it is born protected (see PUT /:id).
+    const { insertId } = await query('INSERT INTO roles (department_id, name, is_qa, is_system, status) VALUES (?, ?, ?, ?, ?)', [body.department_id, body.name, body.is_qa, body.is_qa ? 1 : 0, body.status])
     // Same starting point as existing roles: view the shared screens.
     for (const key of DEFAULT_VIEW) {
       await query('INSERT IGNORE INTO role_permissions (role_id, module_key, can_view, can_create) VALUES (?, ?, 1, ?)',
@@ -47,8 +48,27 @@ r.post('/', requirePerm('roles', 'create'), async (req, res) => {
 
 r.put('/:id', requirePerm('roles', 'edit'), async (req, res) => {
   const body = roleSchema.parse(req.body)
+  const [cur] = await query('SELECT is_qa, is_system, status FROM roles WHERE id = ?', [req.params.id])
+  if (!cur) return res.status(404).json({ error: 'Role not found.' })
+
+  // System roles carry a backend rule (e.g. the testing team keys off is_qa). Their
+  // rule-driving fields are locked here so the portal can't turn the rule off; the
+  // department and name stay editable. Un-protecting is a deliberate DB-only change.
+  let { is_qa, status, is_system } = cur
+  if (cur.is_system) {
+    if (Number(body.is_qa) !== Number(cur.is_qa))
+      return res.status(409).json({ error: 'This is a system role (its behaviour is wired to it). Its QA / testing-team flag can’t be changed from the portal.' })
+    if (body.status !== cur.status)
+      return res.status(409).json({ error: 'This is a system role and can’t be deactivated from the portal.' })
+  } else {
+    // Turning QA on promotes the role to a protected system role and locks it thereafter.
+    is_qa = body.is_qa
+    status = body.status
+    if (body.is_qa && !cur.is_qa) is_system = 1
+  }
+
   try {
-    const { affectedRows } = await query('UPDATE roles SET department_id = ?, name = ?, is_qa = ?, status = ? WHERE id = ?', [body.department_id, body.name, body.is_qa, body.status, req.params.id])
+    const { affectedRows } = await query('UPDATE roles SET department_id = ?, name = ?, is_qa = ?, is_system = ?, status = ? WHERE id = ?', [body.department_id, body.name, is_qa, is_system, status, req.params.id])
     if (!affectedRows) return res.status(404).json({ error: 'Role not found.' })
     res.json({ ok: true })
   } catch (e) {
