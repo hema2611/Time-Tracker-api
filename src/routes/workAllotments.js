@@ -149,7 +149,7 @@ r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req,
   const [projects, employees, departments] = await Promise.all([
     query("SELECT id, name, client_name FROM project_master WHERE status = 'active' ORDER BY name"),
     // department_id: the allotment form lists only the chosen department's people (every role in it).
-    query("SELECT e.id, e.user_id, e.name, e.emp_no, e.photo, e.department_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated','inactive') ORDER BY e.name"),
+    query("SELECT e.id, e.user_id, e.name, e.emp_no, e.photo, e.department_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated','inactive') AND NOT EXISTS (SELECT 1 FROM users au WHERE au.id = e.user_id AND au.role = 'admin') ORDER BY e.name"),
     query("SELECT id, name FROM departments WHERE status = 'active' ORDER BY name"),
   ])
   // Default team: the people on each project (Project master). Off today: approved full-day leave today.

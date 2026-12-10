@@ -4,7 +4,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
 import ExcelJS from 'exceljs'
-import { dayFor, monthFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit, workSplit, clock12 } from '../attendance.js'
+import { dayFor, monthFor, rangeFor, today, officeNetworks, placeOf, officeStartHour, officeEndHour, projectSplit, workSplit, clock12 } from '../attendance.js'
 import { stopAllTimers } from '../allotTimer.js'
 import { kick } from '../agentSockets.js'
 import { tellDevices } from '../realtime.js'
@@ -287,6 +287,15 @@ r.get('/team', async (req, res) => {
 // ?format=xlsx downloads it as Excel (flat rows, no merged cells).
 r.get('/month', async (req, res) => {
   const month = z.string().regex(/^\d{4}-\d{2}$/, 'Pick a valid month.').optional().parse(req.query.month) || today().slice(0, 7)
+  // Optional custom range (week / custom on the web): ?from=YYYY-MM-DD&to=YYYY-MM-DD, up to 92 days, not past today.
+  const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick valid dates.')
+  let from = null, to = null
+  if (req.query.from || req.query.to) {
+    from = ymd.parse(req.query.from); to = ymd.parse(req.query.to)
+    if (to > today()) to = today()
+    if (from > to) [from, to] = [to, from]
+    if ((Date.parse(to) - Date.parse(from)) / 864e5 + 1 > 92) throw Object.assign(new Error('Pick up to 92 days (about 3 months).'), { status: 400 })
+  }
   const lead = canSeeTeam(req.user)
   const people = lead
     ? await query(`SELECT id, name, role FROM users WHERE ${IN_TRACKED} AND status = 'active' ORDER BY name`, TRACKED)
@@ -296,7 +305,7 @@ r.get('/month', async (req, res) => {
   const clock = s => s ? clock12(Date.parse(s)) : '' // 12-hour, office time
   const rows = [], totals = [], unprod = [], items = []
   for (const p of people) {
-    const days = await monthFor(p.id, month)
+    const days = from ? await rangeFor(p.id, from, to) : await monthFor(p.id, month)
     for (const d of days) {
       d.split = await workSplit(p.id, d.date, d) // worked = tickets + tasks + no project
       for (const [kind, list] of [['Ticket', d.split.tickets], ['Task', d.split.tasks]])
@@ -321,7 +330,7 @@ r.get('/month', async (req, res) => {
       noProjectMinutes: days.reduce((s, d) => s + d.split.noProjectMinutes, 0) })
   }
 
-  if (req.query.format !== 'xlsx') return res.json({ month, today: today(), people: totals, rows, items })
+  if (req.query.format !== 'xlsx') return res.json({ month, from, to, today: today(), people: totals, rows, items })
 
   const hours = m => Math.round(m / 6) / 10 // minutes -> hours with one decimal
   // Ticket + task + no project = working hours. No project is worked out from the rounded figures so the row always adds up.
@@ -352,7 +361,7 @@ r.get('/month', async (req, res) => {
   //   ['During work (min)', 'during', 17], ['Seen as', 'how', 26]], unprod)
 
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-  res.setHeader('Content-Disposition', `attachment; filename="Attendance_${month}.xlsx"`)
+  res.setHeader('Content-Disposition', `attachment; filename="Attendance_${from ? `${from}_to_${to}` : month}.xlsx"`)
   await wb.xlsx.write(res)
   res.end()
 })

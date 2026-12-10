@@ -272,7 +272,7 @@ r.get('/options', requirePerm('tickets', 'view'), async (req, res) => {
   }
   const [projects, employees, members] = await Promise.all([
     query("SELECT id, name, ticket_prefix, client_name, status FROM project_master ORDER BY status = 'active' DESC, name"),
-    query("SELECT e.id, e.name, e.emp_no, e.photo, e.user_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') ORDER BY e.name"),
+    query("SELECT e.id, e.name, e.emp_no, e.photo, e.user_id, r.name AS role_name FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.status NOT IN ('resigned','terminated') AND NOT EXISTS (SELECT 1 FROM users au WHERE au.id = e.user_id AND au.role = 'admin') ORDER BY e.name"),
     query('SELECT project_id, employee_id FROM project_master_members'),
   ])
   // Employees assigned to each project, so the assignee picker can surface them first.

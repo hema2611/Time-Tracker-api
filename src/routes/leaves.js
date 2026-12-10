@@ -290,6 +290,65 @@ ${text}`)
   res.json({ text: out.replace(/^["'\s]+|["'\s]+$/g, '') })
 })
 
+// Write. The person types anything (a few words, any language mix, typos); the AI returns an email
+// subject and a short, polite letter body. No greeting or sign-off: the page adds those.
+r.post('/write', requirePerm('leave', 'create'), async (req, res) => {
+  const { text, kind, details, style, today: _t } = z.object({
+    text: z.string().trim().min(3, 'Type a few words about why first.').max(2000),
+    kind: z.enum(['leave', 'permission']).default('leave'),
+    details: z.string().trim().max(300).optional(),
+    style: z.enum(['write', 'polish', 'formal', 'shorter', 'simpler', 'warmer']).default('write'),
+    today: ymd.optional(),
+  }).parse(req.body)
+  // On the first write, the AI also reads the type and the dates/times out of the note, so the form fills itself.
+  const guess = style === 'write'
+  const types = guess && kind === 'leave' ? await leaveTypes(db) : []
+  const today = req.body.today || new Date().toISOString().slice(0, 10)
+  const wd = new Date(today + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
+  const HOW = {
+    write: 'Turn the rough note into a clear, polite, professional letter body, 2 to 4 sentences.',
+    polish: 'Keep the wording close to the original. Only fix grammar, spelling and flow.',
+    formal: 'Make it more formal and respectful, suitable for senior management.',
+    shorter: 'Make it shorter: 1 or 2 sentences, keeping every fact.',
+    simpler: 'Use simple, plain English with short sentences anyone can read.',
+    warmer: 'Make it warmer and friendlier, still polite and professional.',
+  }[style]
+  const out = await aiGenerate(
+    `An employee is writing a ${kind} request to their manager. From their text below, write:
+1. "subject": a short, clear email subject (max 8 words, no quotes, no trailing period), e.g. "Leave request for my sister's wedding".
+2. "body": the letter body. ${HOW} Use only facts from the note${details ? ' and the request details' : ''}. Do not invent reasons, places, names, promises (like covering work or handing over tasks) or anything the note does not say. Include the dates or times from the request details. If the note has a date that does not exist (like "Dec 56" or "Nov 89"), leave it out of the letter completely. No greeting and no sign-off.
+${details ? `
+Request details: ${details}
+` : ''}
+Text:
+${text}
+
+${guess ? (kind === 'leave'
+    ? `3. "leave_type_id": the id of the leave type that fits best, from: ${types.map(t => `${t.id} = ${t.name}`).join('; ')}. Sudden, unplanned or urgent things (illness today, accident, a death, a hospital emergency) are Emergency; planned things are Casual. null if unsure.
+4. "from_date" and "to_date": the leave dates as YYYY-MM-DD if the note says or implies them (today is ${wd} ${today}; "tomorrow", "next Monday", "3 days from Friday" etc.). A one-day leave has from_date = to_date. null if the note gives no date, or a date that does not exist (like "Dec 56" or "Nov 89") — never guess a correction.`
+    : `3. "date" (YYYY-MM-DD), "start_time" and "end_time" (24-hour HH:MM) of the permission if the note says or implies them (today is ${wd} ${today}). null for anything not given.`) : ''}
+Reply with JSON only: {"subject":"...","body":"..."${guess ? (kind === 'leave' ? ',"leave_type_id":null,"from_date":null,"to_date":null' : ',"date":null,"start_time":null,"end_time":null') : ''}}`)
+  if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
+  let j = null
+  try { j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)) } catch { /* below */ }
+  if (!j?.subject || !j?.body) throw fail(502, 'The AI could not write this. Try again, or type a little more.')
+  // Only real calendar dates from today up to the end of next year; impossible ones ("Dec 56", "Nov 89", "2026-02-30") are dropped.
+  const lastDay = `${Number(today.slice(0, 4)) + 1}-12-31`
+  const D = v => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(v || '')) return null
+    const d = new Date(v + 'T00:00:00Z')
+    return !isNaN(d) && d.toISOString().slice(0, 10) === v && v >= today && v <= lastDay ? v : null
+  }
+  const T = v => (/^([01]\d|2[0-3]):[0-5]\d$/.test(v || '') ? v : null)
+  const facts = !guess ? {} : kind === 'leave'
+    ? (() => { const from = D(j.from_date), to = D(j.to_date)
+        return { leave_type_id: types.some(t => t.id === Number(j.leave_type_id)) ? Number(j.leave_type_id) : null,
+          from_date: from, to_date: from ? (to && to >= from ? to : from) : null } })()
+    : (() => { const st = T(j.start_time), et = T(j.end_time)
+        return { date: D(j.date), start_time: st, end_time: st && et && et > st ? et : null } })()
+  res.json({ subject: String(j.subject).replace(/^["'\s]+|["'.\s]+$/g, '').slice(0, 160), body: String(j.body).trim().slice(0, 2500), ...facts })
+})
+
 // Cancel. The applicant can withdraw their own request while it is pending.
 // Someone with edit access can cancel a teammate's pending or approved request (recorded as theirs).
 r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {

@@ -453,10 +453,15 @@ async function dayFlags(userId, events, day, start, end) {
 
 // Every day of a month ("YYYY-MM") for one person, read in one query. Days with no activity are left out.
 export async function monthFor(userId, month) {
-  const [start] = dayBounds(`${month}-01`)
   const [y, m] = month.split('-').map(Number)
-  const next = `${m === 12 ? y + 1 : y}-${String(m === 12 ? 1 : m + 1).padStart(2, '0')}-01`
-  const [end] = dayBounds(next)
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate()
+  return rangeFor(userId, `${month}-01`, `${month}-${String(last).padStart(2, '0')}`)
+}
+
+// Every recorded day from `from` to `to` (YYYY-MM-DD, both included).
+export async function rangeFor(userId, from, to) {
+  const [start] = dayBounds(from)
+  const [, end] = dayBounds(to)
   const byDay = {}
   for (const e of await eventsBetween(userId, start, end)) (byDay[officeDate(e.at)] ||= []).push(e)
   const offices = await officeNetworks()

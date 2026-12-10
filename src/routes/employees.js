@@ -26,6 +26,7 @@ r.get('/directory', async (req, res) => {
             DATE_FORMAT(e.date_of_birth, '%m-%d') AS birthday
        FROM employees e
        LEFT JOIN roles r ON r.id = e.role_id
+      WHERE NOT EXISTS (SELECT 1 FROM users au WHERE au.id = e.user_id AND au.role = 'admin') -- admin is not a working employee
       ORDER BY e.name`,
   )
   res.json({ employees: rows })
