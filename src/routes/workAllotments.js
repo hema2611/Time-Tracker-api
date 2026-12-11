@@ -587,7 +587,8 @@ r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) =
        JOIN work_allotment_members m ON m.item_id = i.id
       WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY}`, [me.id]) : []
   const usedPids = new Set(usedRows.map(r => r.project_id))
-  const remaining = all.filter(p => !usedPids.has(p.id))
+  // Testers add each testing task from the queue's New task (no per-project Add task there), so a project can repeat.
+  const remaining = isQaUser(req) ? all : all.filter(p => !usedPids.has(p.id))
   // any_assigned lets the form tell "you have no projects" apart from "all already added today".
   res.json({ department_id: me.department_id, department_label: me.department_name || null, projects: remaining, any_assigned: all.length > 0 })
 })
@@ -620,7 +621,7 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
        JOIN work_allotment_members m ON m.item_id = i.id
       WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY} AND i.project_id IN (${pids.map(() => '?').join(',')})`,
     [me.id, ...pids]) : []
-  if (existing.length) throw fail(409, 'One of these projects is already in your work for today.')
+  if (existing.length && !isQaUser(req)) throw fail(409, 'One of these projects is already in your work for today.')
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
     await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id], works: i.works.map(w => ({ ...w, assignees: [me.id], by: me.id })) })) })
