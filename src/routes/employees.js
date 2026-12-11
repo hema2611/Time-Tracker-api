@@ -243,12 +243,15 @@ async function syncLogin(db, req, empId, body) {
     }
   }
   if (userId) {
+    const [old] = await db.query('SELECT email FROM users WHERE id = ?', [userId])
     await db.query('UPDATE users SET name = ?, email = ?, role = ?, status = ? WHERE id = ?', [body.name, body.email, body.access_role, status, userId])
     await db.query('UPDATE employees SET user_id = ? WHERE id = ?', [userId, empId])
     await audit(db, req, 'login_updated', 'user', userId, { employee: empId, role: body.access_role, status })
     // Editing never changes an existing PIN. Only a login that has no PIN yet gets one (and the email).
     const [has] = await db.query('SELECT login_pin FROM employees WHERE id = ?', [empId])
-    if (has?.login_pin) return null
+    // A changed email gets the same PIN, so the person can sign in with the new address.
+    const moved = old && String(old.email).trim().toLowerCase() !== String(body.email).trim().toLowerCase()
+    if (has?.login_pin) return moved && status === 'active' ? { mailed: await mailPin({ name: body.name, email: body.email }, has.login_pin) } : null
     const pin = await setPin(db, userId)
     return { mailed: status === 'active' ? await mailPin({ name: body.name, email: body.email }, pin) : false }
   }

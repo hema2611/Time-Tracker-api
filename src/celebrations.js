@@ -22,49 +22,51 @@ function officeNow() {
   return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate(), hour: t.getUTCHours(), date: t.toISOString().slice(0, 10) }
 }
 
-// The shared card: a coloured hero with icons, the message, and the company sign-off.
-function shell({ preheader, hero, heroBg, accent, title, body, highlight, sign }) {
-  return `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F3F0F8">
+
+// Plain, professional card: brand bar, a centred heading, the message, optional facts row and the sign-off.
+const SIGN = 'Team ImagiNET Ventures'
+export function greetingAttachments() {
+  return fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : []
+}
+
+function shell({ preheader, accent, kicker, heading, body, tiles = [] }) {
+  const tile = ([big, small], i) => `<td width="${Math.floor(100 / tiles.length)}%" align="center" style="padding:14px 8px;${i ? 'border-left:1px solid #ECE6F3;' : ''}">
+      <div style="font-size:18px;font-weight:700;color:#1A0833">${big}</div>
+      <div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#8A7F9E;margin-top:3px">${small}</div></td>`
+  return `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F4F2F7">
 <span style="display:none;max-height:0;overflow:hidden">${esc(preheader)}</span>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F3F0F8;padding:32px 12px"><tr><td align="center">
-<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#FFFFFF;border-radius:18px;overflow:hidden;font-family:Segoe UI,Inter,Arial,sans-serif;box-shadow:0 2px 14px rgba(46,16,82,.10)">
-  <tr><td style="background:#4A2A6E;background:linear-gradient(135deg,#3B1F5C,#68428C);padding:18px 32px">
-    <table role="presentation" cellpadding="0" cellspacing="0"><tr>
-      <td style="background:#FFFFFF;border-radius:10px;padding:6px;line-height:0"><img src="cid:logo" width="28" height="28" alt="${COMPANY}" style="display:block"></td>
-      <td style="padding-left:12px;color:#FFFFFF;font-size:16px;font-weight:600">${COMPANY}</td>
-    </tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F4F2F7;padding:32px 12px"><tr><td align="center">
+<table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#FFFFFF;border:1px solid #E7E2EE;border-radius:12px;overflow:hidden;font-family:Segoe UI,Inter,Arial,sans-serif">
+  <tr><td style="height:4px;line-height:4px;font-size:0;background:${accent}">&nbsp;</td></tr>
+  <tr><td style="padding:22px 40px 0">
+    <img src="cid:logo" width="28" height="28" alt="" style="display:inline-block;vertical-align:middle;border:0"><span style="display:inline-block;vertical-align:middle;margin-left:10px;font-size:14px;font-weight:600;color:#3B1F5C">${COMPANY}</span>
   </td></tr>
-  <tr><td align="center" style="background:${heroBg};padding:36px 32px 30px">
-    <div style="font-size:54px;line-height:1.1">${hero}</div>
-    <h1 style="margin:16px 0 0;font-size:26px;line-height:1.3;font-weight:700;color:${accent}">${title}</h1>
+  <tr><td style="padding:30px 40px 6px">
+    <div style="font-size:12px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:${accent}">${kicker}</div>
+    <h1 style="margin:8px 0 0;font-family:Georgia,'Times New Roman',serif;font-size:28px;line-height:1.3;font-weight:normal;color:#1A0833">${heading}</h1>
+    <div style="width:48px;height:2px;background:${accent};margin-top:18px"></div>
   </td></tr>
-  <tr><td style="padding:30px 36px 8px;font-size:15px;line-height:1.7;color:#3D3250">
-    ${body}
-    ${highlight ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:22px 0"><tr><td align="center" style="border:1px dashed ${accent};border-radius:14px;padding:16px;background:${heroBg};font-size:15px;font-weight:600;color:${accent}">${highlight}</td></tr></table>` : ''}
-    <p style="margin:24px 0 4px">With warm wishes,</p>
-    <p style="margin:0 0 28px;font-weight:600;color:#1A0833">${sign}<br><span style="font-weight:400;color:#7A6E8F;font-size:13px">${COMPANY}</span></p>
-  </td></tr>
-  <tr><td style="background:#FAF8FD;border-top:1px solid #EEE8F5;padding:16px 32px;font-size:12px;line-height:1.5;color:#7A6E8F;text-align:center">
-    🎉 Celebrating our people at ${COMPANY} &nbsp;·&nbsp; © ${new Date().getFullYear()} ${COMPANY}
-  </td></tr>
+  <tr><td style="padding:20px 40px 4px;font-size:15px;line-height:1.75;color:#3D3250">${body}</td></tr>
+  ${tiles.length ? `<tr><td style="padding:18px 40px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #ECE6F3;border-radius:10px"><tr>${tiles.map(tile).join('')}</tr></table></td></tr>` : ''}
+  <tr><td style="padding:28px 40px 36px;font-size:15px;line-height:1.6;color:#3D3250">With warm wishes,<br><b style="color:#1A0833">${SIGN}</b></td></tr>
+  <tr><td style="background:#FAF9FC;border-top:1px solid #EEE9F4;padding:14px 40px;font-size:12px;color:#8A7F9E">© ${new Date().getFullYear()} ${COMPANY}</td></tr>
 </table></td></tr></table></body></html>`
 }
+
+const P = 'margin:0 0 14px'
 
 export function birthdayEmail(name) {
   const n = esc(name)
   return {
-    subject: `🎂 Happy Birthday, ${name}!`,
+    subject: `Happy Birthday, ${name}`,
     html: shell({
       preheader: `Wishing you a wonderful birthday from all of us at ${COMPANY}.`,
-      hero: '🎂🎈🎁', heroBg: '#FFF4F7', accent: '#C2185B',
-      title: `Happy Birthday, ${n}!`,
-      body: `<p style="margin:0 0 14px">Dear ${n},</p>
-        <p style="margin:0 0 14px">On behalf of everyone at ${COMPANY}, we wish you a very happy birthday! 🥳</p>
-        <p style="margin:0">Thank you for the energy, ideas and dedication you bring to the team every day. May the year ahead bring you good health, happiness and success in everything you do. Take a moment today to celebrate yourself — you deserve it.</p>`,
-      highlight: '✨ Have a fantastic day and a wonderful year ahead! ✨',
-      sign: 'Team ImagiNET',
+      accent: '#7B3FA8', kicker: 'Birthday wishes', heading: `Happy Birthday, ${n}`,
+      body: `<p style="${P}">Dear ${n},</p>
+        <p style="${P}">On behalf of everyone at ${COMPANY}, we wish you a very happy birthday.</p>
+        <p style="margin:0">Thank you for the energy, ideas and dedication you bring to the team every day. May the year ahead bring you good health, happiness and success in everything you do. Have a wonderful day.</p>`,
     }),
-    text: `Dear ${name},\n\nOn behalf of everyone at ${COMPANY}, we wish you a very happy birthday!\n\nThank you for the energy, ideas and dedication you bring to the team every day. May the year ahead bring you good health, happiness and success in everything you do.\n\nHave a fantastic day and a wonderful year ahead!\n\nWith warm wishes,\nTeam ImagiNET\n${COMPANY}`,
+    text: `Dear ${name},\n\nOn behalf of everyone at ${COMPANY}, we wish you a very happy birthday!\n\nThank you for the energy, ideas and dedication you bring to the team every day. May the year ahead bring you good health, happiness and success in everything you do.\n\nHave a fantastic day and a wonderful year ahead!\n\nWith warm wishes,\n${SIGN}`,
   }
 }
 
@@ -78,19 +80,17 @@ export function anniversaryEmail(name, years, joinDate) {
       ? `${yrs} is a remarkable milestone. Your experience, commitment and loyalty have been a cornerstone of our journey.`
       : 'Your hard work, commitment and the way you support your colleagues make a real difference to our team.'
   return {
-    subject: `🏆 Happy ${ordinal(years)} Work Anniversary, ${name}!`,
+    subject: `Happy ${ordinal(years)} Work Anniversary, ${name}`,
     html: shell({
       preheader: `Congratulations on completing ${yrs} with ${COMPANY}.`,
-      hero: '🏆🎊⭐', heroBg: '#F4EFFB', accent: '#4A2A6E',
-      title: `Happy ${ordinal(years)} Work Anniversary!`,
-      body: `<p style="margin:0 0 14px">Dear ${n},</p>
-        <p style="margin:0 0 14px">Congratulations on completing <b>${yrs}</b> with ${COMPANY}! 🎉</p>
-        <p style="margin:0 0 14px">${line}</p>
+      accent: '#5B2E8C', kicker: 'Work anniversary', heading: `Congratulations on ${yrs}, ${n}`,
+      body: `<p style="${P}">Dear ${n},</p>
+        <p style="${P}">Congratulations on completing <b>${yrs}</b> with ${COMPANY}.</p>
+        <p style="${P}">${line}</p>
         <p style="margin:0">Thank you for everything you have contributed since you joined us. We look forward to many more successful years together.</p>`,
-      highlight: `🗓️ With us since ${since} &nbsp;·&nbsp; ${yrs} of excellence`,
-      sign: 'Management, ImagiNET Ventures',
+      tiles: [[yrs, 'Years of service'], [since, 'With us since']],
     }),
-    text: `Dear ${name},\n\nCongratulations on completing ${yrs} with ${COMPANY}!\n\n${line}\n\nThank you for everything you have contributed since you joined us on ${since}. We look forward to many more successful years together.\n\nWith warm wishes,\nManagement, ImagiNET Ventures\n${COMPANY}`,
+    text: `Dear ${name},\n\nCongratulations on completing ${yrs} with ${COMPANY}!\n\n${line}\n\nThank you for everything you have contributed since you joined us on ${since}. We look forward to many more successful years together.\n\nWith warm wishes,\n${SIGN}`,
   }
 }
 
@@ -131,7 +131,7 @@ export async function sendCelebrations({ force = false } = {}) {
       const claim = await query('INSERT IGNORE INTO celebration_mails (employee_id, kind, year) VALUES (?, ?, ?)', [p.id, kind, now.y])
       if (!claim.affectedRows) continue
       try {
-        const attachments = fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : []
+        const attachments = greetingAttachments(kind)
         await sendMail({ to: p.email, ...make(), attachments })
         sent[kind === 'birthday' ? 'birthdays' : 'anniversaries']++
       } catch (x) {
