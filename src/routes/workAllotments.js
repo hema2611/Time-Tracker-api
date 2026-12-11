@@ -737,7 +737,9 @@ async function myAllotted(req) {
 // Task-level timer: POST /work-allotments/:aid/projects/:pid/tasks/:wid/timer
 r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'view'), async (req, res) => {
   const { action } = z.object({ action: z.enum(['start', 'pause', 'resume', 'stop']) }).parse(req.body)
-  const a = await myAllotted(req)
+  const qa = isQaUser(req)
+  // Testing team can time any task that is in testing, so they needn't be on the allotment.
+  const a = qa ? { aid: Number(req.params.aid), pid: Number(req.params.pid) } : await myAllotted(req)
   const uid = req.user.id
   const wid = req.params.wid
 
@@ -748,7 +750,8 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
   const works = normalizeWorks(itemRow.works)
   const [meT] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [uid])
   const task = works.find(w => w.id === wid)
-  if (!task || !assigned(task, meT?.id)) throw fail(404, 'This task is not given to you.')
+  const mine = !!task && assigned(task, meT?.id)
+  if (!task || (!mine && !qa)) throw fail(404, 'This task is not given to you.')
 
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [uid])
@@ -759,7 +762,8 @@ r.post('/:aid/projects/:pid/tasks/:wid/timer', requirePerm('work_allotment', 'vi
       const [cs] = await tx.query('SELECT status FROM allot_work_status WHERE item_id = ? AND work_id = ?', [itemRow.item_id, wid])
       const cst = cs?.status || 'not_started'
       if (['dev_completed', 'completed', 'closed'].includes(cst)) throw fail(409, 'This task is already completed. Reopen it to track time again.')
-      if (cst === 'in_testing' && !isQaUser(req)) throw fail(409, 'This task is with the testing team. You can’t track time on it until it comes back.')
+      if (!mine && cst !== 'in_testing') throw fail(409, 'You can time this task only while it is in testing.')
+      if (cst === 'in_testing' && !qa) throw fail(409, 'This task is with the testing team. You can’t track time on it until it comes back.')
     }
     const open = async () => {
       // Starting a task auto-switches: stop whatever else (ticket or another task/project) is running first.
@@ -956,13 +960,22 @@ r.get('/testing-queue', requirePerm('work_allotment', 'view'), async (req, res) 
        JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
       WHERE l.user_id = ? AND l.work_id IS NOT NULL AND l.ended_at IS NULL`, [req.user.id]))
     .map(o => `${o.item_id}:${o.work_id}`))
+  // This tester's own time on each task (all days, running piece included), and when anyone last started a timer
+  // on it — a task in testing counts as "not started" until someone starts testing it after it arrived.
+  const logs = await query(
+    `SELECT allotment_id, project_id, work_id, MAX(started_at) AS last_start,
+            SUM(IF(user_id = ?, IF(ended_at IS NULL, TIMESTAMPDIFF(SECOND, started_at, NOW()), seconds), 0)) AS s
+       FROM allot_time_logs WHERE work_id IS NOT NULL GROUP BY allotment_id, project_id, work_id`, [req.user.id])
+  const lg = new Map(logs.map(x => [`${x.allotment_id}:${x.project_id}:${x.work_id}`, { s: Number(x.s), last: x.last_start }]))
   const tasks = rows.map(r => {
     const w = normalizeWorks(r.works).find(x => x.id === r.work_id)
+    const l = lg.get(`${r.allotment_id}:${r.project_id}:${r.work_id}`)
+    const fresh = r.status === 'in_testing' && !(l?.last && l.last >= r.moved_at)
     return {
       kind: 'task', item_id: r.item_id, work_id: r.work_id, allotment_id: r.allotment_id, project_id: r.project_id,
       project_name: r.project_name, client_name: r.client_name,
       text: w?.text || '(task)', priority: w?.priority || null,
-      status: r.status, returned_reason: r.returned_reason, moved_by_name: r.moved_by_name, moved_at: r.moved_at,
+      status: fresh ? 'not_started' : r.status, seconds: l?.s || 0, returned_reason: r.returned_reason, moved_by_name: r.moved_by_name, moved_at: r.moved_at,
       testing_now: open.has(`${r.item_id}:${r.work_id}`),
     }
   }).filter(t => t.text !== '(task)' || true)
@@ -983,16 +996,18 @@ r.get('/testing-queue', requirePerm('work_allotment', 'view'), async (req, res) 
     own.map(o => o.item_id)) : []).map(x => [`${x.item_id}:${x.work_id}`, x]))
   const seen = new Set(tasks.map(t => `${t.item_id}:${t.work_id}`))
   for (const o of own) for (const w of normalizeWorks(o.works)) {
-    const key = `${o.item_id}:${w.id}`, st = ownSt.get(key)
+    const key = `${o.item_id}:${w.id}`, st = ownSt.get(key), l = lg.get(`${o.allotment_id}:${o.project_id}:${w.id}`)
     if (seen.has(key) || st?.status === 'closed') continue
     tasks.push({
       kind: 'task', mine: true, item_id: o.item_id, work_id: w.id, allotment_id: o.allotment_id, project_id: o.project_id,
       project_name: o.project_name, client_name: o.client_name, text: w.text || '(task)', priority: w.priority || null,
-      status: ['completed', 'dev_completed'].includes(st?.status) ? 'completed' : 'in_testing',
+      status: ['completed', 'dev_completed'].includes(st?.status) ? 'completed' : l?.s ? 'in_testing' : 'not_started', seconds: l?.s || 0,
       moved_by_name: o.created_by_name, moved_at: st?.moved_at || o.created_at, testing_now: false,
     })
   }
-  const counts = { in_testing: 0, returned: 0, completed: 0 }
+  // Timer state for rows the tester can time. shortcut: one query per row; fine for a small queue, batch it if the queue grows.
+  for (const t of tasks) t.timer = ['in_testing', 'not_started'].includes(t.status) ? await allotState({ query }, t.allotment_id, t.project_id, req.user.id, t.work_id) : { state: 'idle' }
+  const counts = { not_started: 0, in_testing: 0, returned: 0, completed: 0 }
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1
   res.json({ tasks, counts })
 })
