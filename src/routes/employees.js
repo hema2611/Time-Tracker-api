@@ -167,7 +167,29 @@ r.get('/', requirePerm('employees', 'view'), async (req, res) => {
       ORDER BY e.created_at DESC`,
   )
   for (const e of rows) delete e.login_pin // the PIN is only ever emailed to the employee
+  // Admin sign-ins have no employee record; list them too (read-only) so the master shows everyone with access.
+  const admins = req.query.withAdmins !== '1' ? [] : await query(
+    `SELECT id, name, email, status, last_login_at, created_at FROM users u
+      WHERE role = 'admin' AND NOT EXISTS (SELECT 1 FROM employees e WHERE e.user_id = u.id) ORDER BY name`)
+  for (const u of admins) rows.push({ id: `u${u.id}`, user_id: u.id, admin_user: true, is_admin: 1, name: u.name, email: u.email,
+    role_name: 'Admin', status: u.status === 'active' ? 'active' : 'inactive', last_login_at: u.last_login_at })
   res.json({ employees: rows })
+})
+
+// Admin sign-ins have no employee record: only their name and email are edited here (email is where Forgot PIN goes).
+r.put('/admins/:uid', requirePerm('employees', 'edit'), async (req, res) => {
+  const b = z.object({ name: z.string().trim().min(1, 'Name is required.').max(120), email: z.string().trim().toLowerCase().email('Enter a valid email address.').max(160) }).parse(req.body)
+  const uid = Number(req.params.uid)
+  const [u] = await query("SELECT id FROM users WHERE id = ? AND role = 'admin'", [uid])
+  if (!u) return res.status(404).json({ error: 'Admin not found.' })
+  await assertUnlocked(query, uid)
+  const [dup] = await query('SELECT id FROM users WHERE email = ? AND id <> ?', [b.email, uid])
+  if (dup) return res.status(409).json({ error: 'This email is already used by another login.' })
+  await transaction(async db => {
+    await db.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [b.name, b.email, uid])
+    await audit(db, req, 'admin_updated', 'user', uid, {})
+  })
+  res.json({ ok: true })
 })
 
 r.get('/:id', requirePerm('employees', 'view'), async (req, res) => {
