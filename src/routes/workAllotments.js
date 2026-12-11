@@ -37,7 +37,7 @@ function normalizeWorks(raw) {
   try { arr = typeof raw === 'string' ? JSON.parse(raw) : (Array.isArray(raw) ? raw : []) } catch {}
   return arr.map(w => typeof w === 'string'
     ? { id: strId(w), text: w, priority: null, assignees: null, by: null }
-    : { id: w.id || strId(w.text || ''), text: w.text || '', priority: w.priority || null, assignees: ids(w.assignees), by: w.by ? Number(w.by) : null })
+    : { id: w.id || strId(w.text || ''), text: w.text || '', priority: w.priority || null, assignees: ids(w.assignees), by: w.by ? Number(w.by) : null, at: w.at || null })
 }
 // Is this task given to this employee? A task without assignees belongs to everyone on the project.
 const assigned = (w, empId) => !w.assignees || w.assignees.includes(Number(empId))
@@ -83,6 +83,8 @@ async function statusMap(itemIds) {
 }
 const statusOf = (m, itemId, wid) => m.get(`${itemId}:${wid}`)?.status || 'not_started'
 
+const nowUtc = () => new Date().toISOString().slice(0, 19).replace('T', ' ')
+
 // Serialize works for DB storage, ensuring each has a stable id
 function serializeWorks(arr) {
   return JSON.stringify(arr.map(w => {
@@ -90,6 +92,9 @@ function serializeWorks(arr) {
     const out = { id: w.id || newId(), text: (w.text || '').trim(), priority: w.priority || null }
     if (w.assignees) out.assignees = ids(w.assignees)
     if (w.by) out.by = Number(w.by)
+    // When the task was added. A new task (no `at` yet) is stamped now; older tasks saved before this (at: null) stay without one.
+    if (w.at) out.at = w.at
+    else if (w.at === undefined) out.at = nowUtc()
     return out
   }).filter(w => w.text))
 }
@@ -155,13 +160,10 @@ r.get('/options', requirePerm('work_allotment', ['create', 'edit']), async (req,
   ])
   // Default team: the people on each project (Project master). Off today: approved full-day leave today.
   const [members, leave] = await Promise.all([
-    // QA / testers count as team on every active project (virtual membership — no stored rows).
-    query(`SELECT project_id, employee_id FROM (
-             SELECT pm.project_id, pm.employee_id FROM project_master_members pm JOIN project_master p ON p.id = pm.project_id WHERE p.status = 'active'
-             UNION
-             SELECT p.id AS project_id, e.id AS employee_id FROM project_master p JOIN roles r ON r.is_qa = 1 JOIN employees e ON e.role_id = r.id
-              WHERE p.status = 'active' AND e.status NOT IN ('resigned','terminated','inactive')
-           ) t`),
+    // Testers are left out of the default team: they already get every project's testing work in their
+    // Testing Queue, so they are allotted only when a lead picks them on purpose and gives them a task.
+    query(`SELECT pm.project_id, pm.employee_id FROM project_master_members pm JOIN project_master p ON p.id = pm.project_id
+            WHERE p.status = 'active' AND NOT EXISTS (SELECT 1 FROM employees e JOIN roles r ON r.id = e.role_id AND r.is_qa = 1 WHERE e.id = pm.employee_id)`),
     query(`SELECT DISTINCT e.id FROM leave_requests l JOIN employees e ON e.user_id = l.user_id
             WHERE l.type = 'leave' AND l.status = 'approved' AND ${TODAY} BETWEEN l.from_date AND l.to_date`),
   ])
@@ -499,6 +501,10 @@ async function save(tx, allotmentId, b) {
   const emps = await tx.query(`SELECT id FROM employees WHERE id IN (${eids.map(() => '?').join(',')})`, eids)
   if (emps.length !== eids.length) throw fail(400, 'One of the employees no longer exists.')
 
+  // Testers are on every project already and get all testing work in their Testing Queue, so allotting
+  // them a project only makes sense with a task of their own. A project with no task for them is refused.
+  const testers = await tx.query(`SELECT e.id, e.name FROM employees e JOIN roles r ON r.id = e.role_id AND r.is_qa = 1 WHERE e.id IN (${eids.map(() => '?').join(',')})`, eids)
+
   // A project may land in only one of a person's allotments per day. Otherwise the same project's
   // ticket time has no single allotment to belong to, so it would show on (and be summed into) both.
   const pairs = b.items.flatMap(i => i.employee_ids.map(e => ({ pid: i.project_id, eid: e })))
@@ -521,7 +527,9 @@ async function save(tx, allotmentId, b) {
     const sent = new Set(it.works.map(w => w.id).filter(Boolean))
     const kept = (before.get(it.project_id) || []).filter(w => w.by && !sent.has(w.id) && it.employee_ids.includes(w.by))
     const prev = new Map((before.get(it.project_id) || []).map(w => [w.id, w]))
-    const works = [...it.works.map(w => ({ ...w, by: w.by ?? prev.get(w.id)?.by ?? null })), ...kept]
+    const works = [...it.works.map(w => ({ ...w, by: w.by ?? prev.get(w.id)?.by ?? null, at: prev.has(w.id) ? prev.get(w.id).at : undefined })), ...kept]
+    for (const q of testers) if (it.employee_ids.includes(q.id) && !normalizeWorks(works).some(w => assigned(w, q.id)))
+      throw fail(400, `${q.name} is a tester: they already get every project's testing work in their Testing Queue. Remove them from this project, or add a task for them.`)
     const { insertId } = await tx.query('INSERT INTO work_allotment_items (allotment_id, project_id, works) VALUES (?, ?, ?)',
       [allotmentId, it.project_id, serializeWorks(works)])
     for (const e of it.employee_ids) await tx.query('INSERT INTO work_allotment_members (item_id, employee_id) VALUES (?, ?)', [insertId, e])
@@ -662,7 +670,7 @@ r.put('/items/:iid/works', requirePerm('work_allotment', 'view'), async (req, re
   const others = existing.filter(w => w.by !== me)
   const newMine = works.map(w => {
     const ex = w.id ? mine.get(w.id) : null
-    return { id: ex?.id || newId(), text: w.text, priority: w.priority ?? ex?.priority ?? null, assignees: [me], by: me }
+    return { id: ex?.id || newId(), text: w.text, priority: w.priority ?? ex?.priority ?? null, assignees: [me], by: me, at: ex?.at }
   })
   // A task already marked completed can't be removed or re-worded (undo the completion first).
   const done = new Set((await query('SELECT DISTINCT work_id FROM allot_work_completions WHERE item_id = ?', [iid])).map(d => d.work_id))
@@ -1032,7 +1040,7 @@ r.get('/testing-queue', requirePerm('work_allotment', 'view'), async (req, res) 
       kind: 'task', mine: true, item_id: o.item_id, work_id: w.id, allotment_id: o.allotment_id, project_id: o.project_id,
       project_name: o.project_name, client_name: o.client_name, text: w.text || '(task)', priority: w.priority || null,
       status: ['completed', 'dev_completed'].includes(st?.status) ? 'completed' : l?.s ? 'in_testing' : 'not_started', seconds: l?.s || 0,
-      moved_by_name: o.created_by_name, moved_at: st?.moved_at || o.created_at, testing_now: false,
+      moved_by_name: o.created_by_name, moved_at: st?.moved_at || w.at || o.created_at, testing_now: false,
     })
   }
   // Timer state for rows the tester can time. shortcut: one query per row; fine for a small queue, batch it if the queue grows.
