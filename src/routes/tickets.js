@@ -558,7 +558,7 @@ r.get('/:id', requirePerm('tickets', 'view'), async (req, res) => {
     can: {
       edit: isAdmin(req) || t.created_by === req.user.id, // only an admin or whoever raised it
       status: t.status !== 'closed' ? (!!p.edit || assignee || t.created_by === req.user.id) : isAdmin(req),
-      timer: assignee, // only assignees start / pause / stop the timer
+      timer: assignee || (isQa(req) && t.status === 'in_testing'), // assignees, or a tester on a ticket in testing
       close: isAdmin(req), // only admins and clients close tickets
       attach: !!p.create || !!p.edit || assignee,
       delete: !!p.edit,
@@ -608,7 +608,7 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
 // Status (editors, assignees, or whoever raised it).
 r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   // An optional note travels with the change — the testing team uses it to say why a ticket is sent back.
-  const { status, note } = z.object({ status: z.enum(STATUSES), note: z.string().trim().max(2000).optional() }).parse(req.body)
+  let { status, note } = z.object({ status: z.enum(STATUSES), note: z.string().trim().max(2000).optional() }).parse(req.body)
   const t = await getTicket(req.params.id, req)
   // Closing a ticket: a client-raised ticket is closed by the client (or an admin); an internal
   // ticket (not raised by a client) is closed by the testing team or an admin. Clients can only close.
@@ -628,11 +628,14 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
     if (status === 'in_testing' && !['open', 'in_progress', 'dev_completed'].includes(t.status))
       throw fail(409, 'Only a ticket being worked on can be moved to testing.')
   }
+  // An internal ticket has no client to sign it off: when the testing team passes it, it is closed straight away.
+  const passClose = isQa(req) && status === 'completed' && t.source !== 'client'
+  if (passClose) status = 'closed'
   if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
   let stopped = 0
   await transaction(async tx => {
     await tx.query('UPDATE tickets SET status = ?, completed_at = ?, closed_at = ? WHERE id = ?',
-      [status, status === 'completed' ? new Date() : status === 'closed' ? t.completed_at : null, status === 'closed' ? new Date() : null, t.id])
+      [status, status === 'completed' ? new Date() : status === 'closed' ? (passClose ? new Date() : t.completed_at) : null, status === 'closed' ? new Date() : null, t.id])
     await log(tx, t.id, req.user.id, 'status', `${LABEL[t.status]} → ${LABEL[status]}`)
     // The note (e.g. why the testing team sent it back) goes into the thread so the developer sees it.
     if (note) await tx.query("INSERT INTO ticket_comments (ticket_id, user_id, body, source) VALUES (?, ?, ?, 'comment')", [t.id, req.user.id, note])
@@ -817,7 +820,9 @@ r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
 export async function runTicketTimer(req, ticketId, b, { scoped = true } = {}) {
   const t = await getTicket(ticketId, scoped ? req : null) // the agent skips the list scope: the assignee check below is the rule
   // Only the people assigned to the ticket run its timer (stop stays allowed so nobody is left with one running).
-  if (b.action !== 'stop' && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
+  // Testers aren't assignees, but they time the testing of any ticket that is in testing.
+  const qaTesting = isQa(req) && t.status === 'in_testing'
+  if (b.action !== 'stop' && !qaTesting && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only the people assigned to this ticket can start, pause or resume its timer.')
   if (t.approval === 'pending' && (b.action === 'start' || b.action === 'resume')) throw fail(409, 'This “New work” ticket is waiting for an admin’s approval before work can start.')
   if ((b.action === 'start' || b.action === 'resume')) {
     // Developer-completed or done tickets can't be timed; one in testing can be timed only by the testing team.
