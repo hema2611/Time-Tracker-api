@@ -52,7 +52,7 @@ app.get('/api/internal/close-stale-timers', async (req, res) => {
   try { await closeStaleTimers(); const eods = await autoSubmitEods(); res.json({ ok: true, eods }) } catch (e) { res.status(500).json({ error: String(e?.message || e) }) }
 })
 
-// Daily birthday / work-anniversary greetings (Vercel Cron at 9 AM IST; same secret as above).
+// Daily birthday / work-anniversary greetings (Vercel Cron at 04:00 UTC = 9:30 AM IST; on the Hobby plan it may fire any time in that hour, still after 9 AM).
 app.get('/api/internal/celebrations', async (req, res) => {
   const secret = process.env.CRON_SECRET
   if (secret && req.get('authorization') !== `Bearer ${secret}` && req.query.key !== secret) return res.status(401).json({ error: 'Unauthorized.' })
