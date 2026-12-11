@@ -9,10 +9,8 @@ import { mailParticipants, postToChat, chatEnabled } from '../eventNotify.js'
 
 const r = Router()
 // Reading: anyone who can view Events or the Holiday Calendar (events show on the calendar too).
-// Changing: Events permission, and admin only (below).
+// Changing: Events create (POST) / edit (PUT, DELETE) permission from Manage Roles.
 r.use(requireAuth, (req, res, next) => requirePerm(req.method === 'GET' ? ['events', 'holiday_calendar'] : 'events', req.method === 'GET' ? 'view' : undefined)(req, res, next))
-// Everyone with access views; only admins add, change or delete (owner's rule, 2026-12-01).
-r.use((req, res, next) => (req.method === 'GET' || req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Events are view only.' })))
 
 const d = v => (v === '' || v == null ? null : v)
 const timeStr = z.preprocess(d, z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/, 'Pick a time.').nullable())
