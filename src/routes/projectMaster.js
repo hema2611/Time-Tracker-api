@@ -79,12 +79,12 @@ r.post('/types', requirePerm('projects', ['create', 'edit']), async (req, res) =
   res.status(201).json({ name })
 })
 
-// Each client email gets one client login (shared across their projects). No PIN is emailed here:
-// the admin sends it with the key button when the client should start signing in.
+// Each client email gets one client login (shared across their projects). A new client gets a PIN
+// by email when the project is saved; an existing client keeps theirs.
 async function syncClients(tx, req, projectId, emails) {
-  const ids = []
+  const ids = [], fresh = []
   for (const email of emails) {
-    const [u] = await tx.query('SELECT id, role, status, name FROM users WHERE email = ?', [email])
+    const [u] = await tx.query('SELECT id, role, status, name, login_pin FROM users WHERE email = ?', [email])
     if (u && u.role !== 'client') throw fail(409, `${email} already belongs to an employee login. Use a different client email.`)
     let id = u?.id
     if (!id) {
@@ -94,6 +94,8 @@ async function syncClients(tx, req, projectId, emails) {
         [name, email, await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 10), req.user.id]))
     } else if (u.status !== 'active') await tx.query("UPDATE users SET status = 'active' WHERE id = ?", [id])
     ids.push(id)
+    // A client with no PIN yet gets one now; it is emailed once the save has gone through.
+    if (!u?.login_pin) fresh.push({ name: u?.name || email.split('@')[0], email, pin: await setPin(tx, id) })
   }
   const before = await tx.query('SELECT user_id FROM project_clients WHERE project_id = ?', [projectId])
   await tx.query('DELETE FROM project_clients WHERE project_id = ?', [projectId])
@@ -104,11 +106,13 @@ async function syncClients(tx, req, projectId, emails) {
     const [still] = await tx.query('SELECT 1 FROM project_clients WHERE user_id = ? LIMIT 1', [b.user_id])
     if (!still) await tx.query("UPDATE users SET status = 'deactivated' WHERE id = ? AND role = 'client'", [b.user_id])
   }
+  return fresh
 }
 
 const save = async (req, id) => {
   const body = schema.parse(req.body)
   const [dup] = await query('SELECT name FROM project_master WHERE ticket_prefix = ? AND id <> ?', [body.ticket_prefix, id || 0])
+  let fresh = []
   if (dup) throw fail(409, `Ticket Abbreviation ${body.ticket_prefix} is already used by “${dup.name}”.`)
   await transaction(async tx => {
     if (id) {
@@ -117,29 +121,34 @@ const save = async (req, id) => {
     } else {
       ;({ insertId: id } = await tx.query(`INSERT INTO project_master (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')})`, COLS.map(c => body[c])))
     }
-    await syncClients(tx, req, id, body.client_emails)
+    fresh = await syncClients(tx, req, id, body.client_emails)
   })
-  return { id }
+  let pinsMailed = 0
+  if (!req.body?.skip_pin_mail) for (const c of fresh) if (await mailPin(c, c.pin, 'client', { cc: TEST_CC })) pinsMailed++
+  return { id, newClients: fresh.length, pinsMailed }
 }
 
 r.post('/', requirePerm('projects', 'create'), async (req, res) => res.status(201).json(await save(req, null)))
 r.put('/:id', requirePerm('projects', 'edit'), async (req, res) => res.json({ ok: true, ...(await save(req, Number(req.params.id))) }))
 
-// Re-issue and email login PINs to a project's existing clients (e.g. clients added before PIN emails,
-// or who lost their PIN). Each gets a fresh PIN; a copy is cc'd to shakina@imaginetventures.com for now.
+// Email login PINs to a project's clients (all of them, or only body.emails, e.g. the ones just added).
+// A client who already has a PIN keeps it, so a signed-in client is never locked out; only a client
+// without one gets a new PIN. A copy is cc'd to shakina@imaginetventures.com for now.
 r.post('/:id/resend-client-pins', requirePerm('projects', 'edit'), async (req, res) => {
   const pid = Number(req.params.id)
   const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [pid])
   if (!proj) throw fail(404, 'Project not found.')
-  const clients = await query(
-    `SELECT u.id, u.name, u.email FROM project_clients pc JOIN users u ON u.id = pc.user_id
-      WHERE pc.project_id = ? AND u.role = 'client' ORDER BY u.email`, [pid])
+  const only = Array.isArray(req.body?.emails) ? req.body.emails.map(e => String(e).trim().toLowerCase()) : []
+  const clients = (await query(
+    `SELECT u.id, u.name, u.email, u.login_pin FROM project_clients pc JOIN users u ON u.id = pc.user_id
+      WHERE pc.project_id = ? AND u.role = 'client' ORDER BY u.email`, [pid]))
+    .filter(c => !only.length || only.includes(String(c.email).toLowerCase()))
   if (!clients.length) throw fail(404, 'This project has no client logins to send a PIN to.')
   const mails = await transaction(async tx => {
     const out = []
     for (const c of clients) {
       await tx.query("UPDATE users SET status = 'active' WHERE id = ? AND role = 'client'", [c.id])
-      out.push({ ...c, pin: await setPin(tx, c.id) })
+      out.push({ ...c, pin: c.login_pin || await setPin(tx, c.id) })
     }
     return out
   })

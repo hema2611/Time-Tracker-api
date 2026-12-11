@@ -11,7 +11,7 @@ import {
 } from '@simplewebauthn/server'
 import config from '../config.js'
 import { query, audit } from '../db.js'
-import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth } from '../middleware/auth.js'
+import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth, sessionBusy, BUSY_MSG } from '../middleware/auth.js'
 
 const r = Router()
 const db = { query }
@@ -134,7 +134,11 @@ r.post('/login/verify', loginLimit, async (req, res) => {
   if (!v.verified) return fail()
   await query('UPDATE webauthn_credentials SET counter = ?, last_used_at = UTC_TIMESTAMP() WHERE id = ?', [v.authenticationInfo.newCounter, cred.id])
   const [user] = await query('SELECT * FROM users WHERE id = ?', [cred.user_id])
-  // Fresh session id replaces any previous one: one live device per user (see login in auth.js).
+  // First come, first served: refused while the account is in use on another device of the same kind.
+  if (await sessionBusy(user.id, req)) {
+    await audit(db, req, 'login_busy', 'user', user.id, {})
+    return res.status(409).json({ error: BUSY_MSG, code: 'session_busy' })
+  }
   const sid = await startSession(user.id, req, 'last_login_at = NOW(), ')
   req.user = user
   await audit(db, req, 'login', 'user', user.id, { method: 'fingerprint' })

@@ -18,7 +18,8 @@ export async function setPin(db, userId) {
     if (!taken) break
     if (tries > 200) throw Object.assign(new Error('Could not find a free PIN. Try again.'), { status: 500 })
   }
-  await db.query('UPDATE users SET password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP() WHERE id = ?', [await bcrypt.hash(pin, 10), userId])
+  // A new PIN also ends every session, so the account is free to sign in again (see sessionBusy).
+  await db.query('UPDATE users SET password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP(), session_token = NULL, phone_session_token = NULL WHERE id = ?', [await bcrypt.hash(pin, 10), userId])
   await db.query('UPDATE users SET login_pin = ? WHERE id = ?', [pin, userId])
   await db.query('UPDATE employees SET login_pin = ? WHERE user_id = ?', [pin, userId])
   return pin

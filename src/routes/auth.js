@@ -8,7 +8,7 @@ import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
 import { isPin, setPin, mailPin } from '../pin.js'
-import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth } from '../middleware/auth.js'
+import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth, sessionBusy, BUSY_MSG } from '../middleware/auth.js'
 import { isProtectedUser } from '../protected.js'
 
 const r = Router()
@@ -35,8 +35,11 @@ r.post('/login', async (req, res) => {
     await audit(db, req, 'login_deactivated', 'user', user.id, {})
     return res.status(403).json({ error: 'Your account is deactivated. Please contact your admin.' })
   }
-  // A fresh session id for this sign-in replaces any previous one, so the user's other
-  // device (if any) is signed out at once: only one live device per user at a time.
+  // First come, first served: refused while the account is in use on another device of the same kind.
+  if (await sessionBusy(user.id, req)) {
+    await audit(db, req, 'login_busy', 'user', user.id, {})
+    return res.status(409).json({ error: BUSY_MSG, code: 'session_busy' })
+  }
   const sid = await startSession(user.id, req, 'last_login_at = NOW(), ')
   req.user = user
   await audit(db, req, 'login', 'user', user.id)

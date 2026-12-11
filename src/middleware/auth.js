@@ -19,13 +19,23 @@ const slot = sid => String(sid || '').startsWith('p:') ? ['phone_session_token',
 // session (that signed people out of both). Locally the sid is "l:<token>" and is never stored:
 // the one-device rule only applies on staging / live (NODE_ENV=production).
 const LOCAL = config.env !== 'production'
+// First come, first served: while a session of the same kind (computer / phone) is still in use, a new
+// sign-in is refused. A session counts as in use until it signs out or has been idle for SESSION_HOURS.
+export async function sessionBusy(userId, req) {
+  if (LOCAL) return false
+  const phone = isPhone(req), col = phone ? 'phone_session_token' : 'session_token', seen = phone ? 'phone_session_seen_at' : 'session_seen_at'
+  const [u] = await query(`SELECT 1 FROM users WHERE id = ? AND ${col} IS NOT NULL AND ${seen} > UTC_TIMESTAMP() - INTERVAL ? HOUR`, [userId, config.sessionHours])
+  return !!u
+}
+export const BUSY_MSG = 'This account is already signed in on another device. Sign out there first, then try again.'
+
 export async function startSession(userId, req, extraSet = '', extraArgs = []) {
   const token = newSessionToken(), phone = isPhone(req)
   if (LOCAL) {
     if (extraSet) await query(`UPDATE users SET ${extraSet.trim().replace(/,$/, '')} WHERE id = ?`, [...extraArgs, userId])
     return `l:${token}`
   }
-  await query(`UPDATE users SET ${extraSet}${phone ? 'phone_session_token' : 'session_token'} = ? WHERE id = ?`, [...extraArgs, token, userId])
+  await query(`UPDATE users SET ${extraSet}${phone ? 'phone_session_token = ?, phone_session_seen_at' : 'session_token = ?, session_seen_at'} = UTC_TIMESTAMP() WHERE id = ?`, [...extraArgs, token, userId])
   return phone ? `p:${token}` : token
 }
 export async function endSession(userId, sid) {
@@ -69,7 +79,11 @@ export async function requireAuth(req, res, next) {
     if (!sessionLive(user, sid)) { res.status(401).json({ error: 'Signed out: your account was signed in on another ' + (String(sid).startsWith('p:') ? 'phone' : 'computer') + '.', code: 'session_superseded' }); return }
     // Sliding session: while the portal is in use, re-issue the cookie at most every 10 min so only
     // SESSION_HOURS of NO use signs a person out (not SESSION_HOURS after sign-in).
-    if (Date.now() / 1000 - iat > 600) res.cookie(COOKIE, signSession(user, sid), cookieOptions)
+    if (Date.now() / 1000 - iat > 600) {
+      res.cookie(COOKIE, signSession(user, sid), cookieOptions)
+      // Keep the session marked as in use (see sessionBusy).
+      if (!String(sid).startsWith('l:')) query(`UPDATE users SET ${String(sid).startsWith('p:') ? 'phone_session_seen_at' : 'session_seen_at'} = UTC_TIMESTAMP() WHERE id = ?`, [user.id]).catch(() => {})
+    }
     req.user = user
     next()
   } catch (e) {
