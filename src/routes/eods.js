@@ -119,7 +119,7 @@ r.post('/preview', async (req, res) => {
     if (pts.length && name) map.set(it.project_id, { project_name: name, points: [...prev, ...pts], from: prev.length })
   }
   const reports = [...map.values()].sort((a, c) => a.project_name.localeCompare(c.project_name))
-  res.json({ date, count: reports.length, ...(await eodPreview(req.user.id, date, reports, { note: b.note || '' })) })
+  res.json({ date, count: reports.length, reports, ...(await eodPreview(req.user.id, date, reports, { note: b.note || '' })) })
 })
 
 // GET /eods?from=&to=&user_id=&status= : the list (default: today).
