@@ -94,6 +94,17 @@ export function anniversaryEmail(name, years, joinDate) {
   }
 }
 
+// The tracking table creates itself, so greetings work even where migration 042 was never run.
+let tableReady
+const ensureTable = () => (tableReady ||= query(`CREATE TABLE IF NOT EXISTS celebration_mails (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  employee_id INT UNSIGNED NOT NULL,
+  kind ENUM('birthday','anniversary') NOT NULL,
+  year SMALLINT UNSIGNED NOT NULL,
+  sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_celebration (employee_id, kind, year)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`).catch(e => { tableReady = null; throw e }))
+
 // Sends today's greetings that have not gone out yet. Returns { birthdays, anniversaries }.
 export async function sendCelebrations({ force = false } = {}) {
   const now = officeNow()
@@ -107,6 +118,7 @@ export async function sendCelebrations({ force = false } = {}) {
         AND (${match('e.date_of_birth')} OR ${match('e.join_date')})`,
     [now.m, now.d, now.m, now.d])
   const sent = { birthdays: 0, anniversaries: 0 }
+  if (people.length) await ensureTable()
   for (const p of people) {
     const jobs = []
     const md = v => v && (() => { const s = String(v instanceof Date ? v.toISOString() : v).slice(0, 10); return { y: +s.slice(0, 4), m: +s.slice(5, 7), d: +s.slice(8, 10), s } })()
