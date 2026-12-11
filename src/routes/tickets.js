@@ -616,6 +616,9 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   if (isClient(req) && status !== 'closed') throw fail(403, 'Clients can close a ticket; other status changes are made by our team.')
   if (isClient(req) && status === 'closed' && t.status !== 'completed') throw fail(400, 'You can close a ticket only once it is marked completed.')
   if (!isAdmin(req) && !isClient(req) && !qaCanClose && (status === 'closed' || t.status === 'closed')) throw fail(403, 'Only an admin, the client, or the testing team (internal tickets only) can close a ticket.')
+  // Reopening a closed ticket: a client ticket only by the client (through "Not working — reopen"); an internal one by the testing team (or an admin).
+  if (t.status === 'closed' && t.source === 'client' && !isClient(req)) throw fail(403, 'This client ticket was closed by the client. Only the client can reopen it.')
+  if (t.status === 'closed' && t.source !== 'client' && !isQa(req) && !isAdmin(req)) throw fail(403, 'Only the testing team can reopen a closed internal ticket.')
   if (!isClient(req) && !isQa(req) && !perms(req).edit && t.created_by !== req.user.id && !(await isAssignee(t.id, req.user.id))) throw fail(403, 'Only assignees, the person who raised it or an editor can change the status.')
   // Developer (an assignee/raiser who isn't the testing team, an admin or an editor) follows the strict
   // pipeline: they can work it, mark it developer-completed, and hand it to testing — but can't mark it
