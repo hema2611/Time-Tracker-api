@@ -94,24 +94,27 @@ async function checkLeave(db, userId, from, to, typeId, past = false) {
 }
 
 // wfh = the new request is work from home: a permission on that day is fine (a few hours away from home work).
-async function assertNoOverlap(db, userId, from, to, start, end, wfh = false) {
+// who: the person's name when a manager records leave for someone else (the messages say "You" otherwise).
+async function assertNoOverlap(db, userId, from, to, start, end, wfh = false, who = null) {
+  const has = who ? `${who} already has` : 'You already have'
+  const span = x => String(x.from_date) === String(x.to_date) ? `on ${nice(String(x.from_date))}` : `from ${nice(String(x.from_date))} to ${nice(String(x.to_date))}`
   const rows = await db.query(
     `SELECT type, from_date, to_date, start_time, end_time FROM leave_requests
       WHERE user_id = ? AND status IN ${COUNTED} AND from_date <= ? AND to_date >= ?`, [userId, to, from])
   for (const x of rows) {
-    if (x.type === 'leave') throw fail(409, `You already have leave from ${nice(String(x.from_date))} to ${nice(String(x.to_date))}.`)
+    if (x.type === 'leave') throw fail(409, `${has} leave ${span(x)}.`)
     if (x.type === 'wfh') {
       if (start && end) continue // permission on a work-from-home day
-      throw fail(409, `You already have work from home from ${nice(String(x.from_date))} to ${nice(String(x.to_date))}.`)
+      throw fail(409, `${has} work from home ${span(x)}.`)
     }
     if (wfh) continue // existing permission inside a work-from-home request
     // Permission vs permission on the same day: only a clash if the times overlap.
     if (start && end) {
       if (toMin(start) < toMin(String(x.end_time).slice(0, 5)) && toMin(end) > toMin(String(x.start_time).slice(0, 5))) {
-        throw fail(409, `You already have a permission from ${String(x.start_time).slice(0, 5)} to ${String(x.end_time).slice(0, 5)} that day.`)
+        throw fail(409, `${has} a permission from ${String(x.start_time).slice(0, 5)} to ${String(x.end_time).slice(0, 5)} that day.`)
       }
     } else {
-      throw fail(409, `You already have a permission on ${nice(String(x.from_date))}. Cancel it first or pick other dates.`)
+      throw fail(409, `${has} a permission on ${nice(String(x.from_date))}. Cancel it first or pick other dates.`)
     }
   }
 }
@@ -405,14 +408,14 @@ r.post('/record', requirePerm('leave', 'edit'), async (req, res) => {
   const b = z.object({ user_id: z.coerce.number().int().positive({ message: 'Pick a person.' }), leave_type_id: z.coerce.number().int().positive({ message: 'Pick a leave type.' }),
     from_date: ymd, to_date: ymd, notice: z.enum(['informed', 'uninformed']), reason: z.string().trim().max(3000).optional() }).parse(req.body)
   if (b.user_id === req.user.id && !isAdmin(req)) throw fail(403, 'You cannot record leave for yourself.')
-  if (b.to_date > officeNow().date) throw fail(400, 'Only past dates or today. For future dates the person applies as usual.')
+  if (b.notice === 'uninformed' && b.to_date > officeNow().date) throw fail(400, 'An uninformed leave can only be on a past date or today.')
   const [u] = await query('SELECT name FROM users WHERE id = ?', [b.user_id])
   if (!u) throw fail(404, 'Person not found.')
   const subject = b.notice === 'informed' ? 'Leave informed in person' : 'Uninformed leave'
   const out = await transaction(async tx => {
     await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [b.user_id])
     const c = await checkLeave(tx, b.user_id, b.from_date, b.to_date, b.leave_type_id, true)
-    await assertNoOverlap(tx, b.user_id, b.from_date, b.to_date)
+    await assertNoOverlap(tx, b.user_id, b.from_date, b.to_date, null, null, false, u.name)
     const { insertId } = await tx.query(
       `INSERT INTO leave_requests (user_id, type, leave_type_id, from_date, to_date, days, subject, reason, status, decided_by, decided_at, decision_note)
        VALUES (?, 'leave', ?, ?, ?, ?, ?, ?, 'approved', ?, NOW(), ?)`,
