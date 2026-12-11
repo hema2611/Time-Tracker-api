@@ -22,13 +22,13 @@ export async function mailAdminsForApproval(applicantUserId, req) {
       WHERE u.id = ?`, [applicantUserId])
   const admins = (await query("SELECT name, email FROM users WHERE role = 'admin' AND status = 'active' AND email IS NOT NULL AND email <> '' AND id <> ?", [applicantUserId]))
   if (!admins.length || !who) return 0
-  const leave = req.type === 'leave'
-  const kind = leave ? 'Leave' : 'Permission'
-  const when = leave
+  const leave = req.type === 'leave', wfh = req.type === 'wfh'
+  const kind = leave ? 'Leave' : wfh ? 'Work from home' : 'Permission'
+  const when = leave || wfh
     ? `${fmtDate(req.from_date)}${req.to_date !== req.from_date ? ` – ${fmtDate(req.to_date)}` : ''} · ${req.days} working day${req.days === 1 ? '' : 's'}`
     : `${fmtDate(req.from_date)} · ${fmtTime(req.start_time)} – ${fmtTime(req.end_time)} (${fmtMin(req.minutes)})`
   const row = (k, v) => (v ? `<tr><td style="padding:7px 0;color:#7A6E8F;font-size:13px;width:130px;vertical-align:top">${k}</td><td style="padding:7px 0;color:#1A0833;font-size:14px;font-weight:600">${v}</td></tr>` : '')
-  const subject = `${leave ? '🗓️' : '⏱️'} ${kind} approval needed: ${who.name} – ${req.subject}`
+  const subject = `${leave ? '🗓️' : wfh ? '🏠' : '⏱️'} ${kind} approval needed: ${who.name} – ${req.subject}`
   const html = `<!DOCTYPE html><html><body style="margin:0;padding:0;background:#F3F0F8">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F3F0F8;padding:32px 12px"><tr><td align="center">
 <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#FFFFFF;border-radius:16px;overflow:hidden;font-family:Segoe UI,Inter,Arial,sans-serif;box-shadow:0 2px 12px rgba(46,16,82,.08)">
@@ -43,7 +43,7 @@ export async function mailAdminsForApproval(applicantUserId, req) {
     <h1 style="margin:14px 0 6px;font-size:21px;font-weight:600;color:#1A0833">${kind} request from ${esc(who.name)}</h1>
     <p style="margin:0 0 20px;font-size:14px;color:#7A6E8F">${esc([who.role_name, who.department_name, who.emp_no].filter(Boolean).join(' · '))}</p>
     <table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-top:1px solid #EEE8F5;border-bottom:1px solid #EEE8F5;margin-bottom:22px">
-      ${row('Type', esc(leave ? `Leave · ${req.leave_type || ''}` : 'Permission'))}${row('When', esc(when))}${row('Subject', esc(req.subject))}
+      ${row('Type', esc(leave ? `Leave · ${req.leave_type || ''}` : kind))}${row('When', esc(when))}${row('Subject', esc(req.subject))}
     </table>
     <div style="border-left:3px solid #68428C;background:#FAF8FD;border-radius:0 10px 10px 0;padding:14px 18px;margin-bottom:24px;font-size:14px;line-height:1.65;color:#3D3250;white-space:pre-line">${esc(req.reason)}</div>
     <table role="presentation" cellpadding="0" cellspacing="0" style="margin-bottom:26px"><tr><td style="border-radius:10px;background:#68428C">

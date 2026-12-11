@@ -92,12 +92,18 @@ async function checkLeave(db, userId, from, to, typeId) {
   return { ...wd, year, leave_type: lt.name, quota, used, remaining, remainingAfter: remaining - wd.days }
 }
 
-async function assertNoOverlap(db, userId, from, to, start, end) {
+// wfh = the new request is work from home: a permission on that day is fine (a few hours away from home work).
+async function assertNoOverlap(db, userId, from, to, start, end, wfh = false) {
   const rows = await db.query(
     `SELECT type, from_date, to_date, start_time, end_time FROM leave_requests
       WHERE user_id = ? AND status IN ${COUNTED} AND from_date <= ? AND to_date >= ?`, [userId, to, from])
   for (const x of rows) {
     if (x.type === 'leave') throw fail(409, `You already have leave from ${nice(String(x.from_date))} to ${nice(String(x.to_date))}.`)
+    if (x.type === 'wfh') {
+      if (start && end) continue // permission on a work-from-home day
+      throw fail(409, `You already have work from home from ${nice(String(x.from_date))} to ${nice(String(x.to_date))}.`)
+    }
+    if (wfh) continue // existing permission inside a work-from-home request
     // Permission vs permission on the same day: only a clash if the times overlap.
     if (start && end) {
       if (toMin(start) < toMin(String(x.end_time).slice(0, 5)) && toMin(end) > toMin(String(x.start_time).slice(0, 5))) {
@@ -110,6 +116,7 @@ async function assertNoOverlap(db, userId, from, to, start, end) {
 }
 
 const db = { query }
+const KIND = { leave: 'leave', permission: 'permission', wfh: 'work-from-home' } // how the AI prompts name each request
 
 // ---------- Leave types (configuration) ----------
 // Everyone can read the active types; Leave Types edit access (or admin) manages them.
@@ -187,7 +194,7 @@ r.get('/', requirePerm('leave', 'view'), async (req, res) => {
   const where = ['YEAR(l.from_date) = ?']
   const params = [year]
   if (!team) { where.push('l.user_id = ?'); params.push(req.user.id) }
-  if (['leave', 'permission'].includes(req.query.type)) { where.push('l.type = ?'); params.push(req.query.type) }
+  if (['leave', 'permission', 'wfh'].includes(req.query.type)) { where.push('l.type = ?'); params.push(req.query.type) }
   if (['pending', 'approved', 'rejected', 'cancelled'].includes(req.query.status)) { where.push('l.status = ?'); params.push(req.query.status) }
 
   const rows = await query(
@@ -231,7 +238,8 @@ r.get('/', requirePerm('leave', 'view'), async (req, res) => {
 const leaveBody = z.object({ type: z.literal('leave'), leave_type_id: z.coerce.number().int().positive({ message: 'Pick a leave type.' }), from_date: ymd, to_date: ymd, subject, reason })
 const permissionBody = z.object({ type: z.literal('permission'), date: ymd, start_time: hm, end_time: hm, subject, reason })
   .refine(v => toMin(v.end_time) > toMin(v.start_time), { message: 'The "to" time must be after the "from" time.', path: ['end_time'] })
-const body = z.discriminatedUnion('type', [leaveBody, permissionBody])
+const wfhBody = z.object({ type: z.literal('wfh'), from_date: ymd, to_date: ymd, subject, reason })
+const body = z.discriminatedUnion('type', [leaveBody, permissionBody, wfhBody])
 
 r.post('/', requirePerm('leave', 'create'), async (req, res) => {
   const b = body.parse(req.body)
@@ -253,6 +261,20 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
       return { id: insertId, days: c.days, remaining: c.remainingAfter, quota: c.quota, leave_type: c.leave_type }
     }
 
+    // Work from home: whole working days, approved like leave, never from a leave balance, no limit.
+    if (b.type === 'wfh') {
+      if (b.from_date < officeNow().date) throw fail(400, 'Work from home cannot start in the past. Pick today or a later date.')
+      if (b.to_date < b.from_date) throw fail(400, 'The "to" date must be the same as or after the "from" date.')
+      if ((Date.parse(b.to_date) - Date.parse(b.from_date)) / 86400000 + 1 > MAX_SPAN_DAYS) throw fail(400, `A single request can cover at most ${MAX_SPAN_DAYS} days.`)
+      const wd = await workingDays(tx, b.from_date, b.to_date)
+      if (wd.days === 0) throw fail(400, 'Those dates are all weekends or holidays, so no request is needed.')
+      await assertNoOverlap(tx, req.user.id, b.from_date, b.to_date, null, null, true)
+      const { insertId } = await tx.query(
+        `INSERT INTO leave_requests (user_id, type, from_date, to_date, days, subject, reason) VALUES (?, 'wfh', ?, ?, ?, ?, ?)`,
+        [req.user.id, b.from_date, b.to_date, wd.days, b.subject, b.reason])
+      return { id: insertId, days: wd.days }
+    }
+
     // Permission: today or later; today only from the current time onwards.
     const now = officeNow()
     if (b.date < now.date) throw fail(400, 'Permission cannot be for a past date. Pick today or a later date.')
@@ -272,7 +294,7 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
     return { id: insertId, minutes }
   })
   // Every admin gets an approval email (never blocks the request).
-  const mailed = await mailAdminsForApproval(req.user.id, b.type === 'leave'
+  const mailed = await mailAdminsForApproval(req.user.id, b.type !== 'permission'
     ? { ...b, days: out.days, leave_type: out.leave_type }
     : { ...b, from_date: b.date, to_date: b.date, minutes: out.minutes }).catch(e => { console.error('leave approval mail:', e.message); return 0 })
   res.status(201).json({ ...out, adminsMailed: mailed })
@@ -280,9 +302,9 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
 
 // AI: correct the body of a leave / permission letter (grammar, spelling, a polite professional tone).
 r.post('/polish', requirePerm('leave', 'create'), async (req, res) => {
-  const { text, kind } = z.object({ text: z.string().trim().min(1, 'Nothing to improve.').max(2000), kind: z.enum(['leave', 'permission']).default('leave') }).parse(req.body)
+  const { text, kind } = z.object({ text: z.string().trim().min(1, 'Nothing to improve.').max(2000), kind: z.enum(['leave', 'permission', 'wfh']).default('leave') }).parse(req.body)
   const out = await aiGenerate(
-    `You are editing the body of an employee's ${kind} request letter to their manager. Correct the grammar and spelling and make it clear, polite and professional English. Keep the meaning, dates, times and every fact exactly as given — do not add new facts, a greeting or a sign-off. Keep it about the same length. Output only the corrected text.
+    `You are editing the body of an employee's ${KIND[kind]} request letter to their manager. Correct the grammar and spelling and make it clear, polite and professional English. Keep the meaning, dates, times and every fact exactly as given — do not add new facts, a greeting or a sign-off. Keep it about the same length. Output only the corrected text.
 
 Text:
 ${text}`)
@@ -295,7 +317,7 @@ ${text}`)
 r.post('/write', requirePerm('leave', 'create'), async (req, res) => {
   const { text, kind, details, style, today: _t } = z.object({
     text: z.string().trim().min(3, 'Type a few words about why first.').max(2000),
-    kind: z.enum(['leave', 'permission']).default('leave'),
+    kind: z.enum(['leave', 'permission', 'wfh']).default('leave'),
     details: z.string().trim().max(300).optional(),
     style: z.enum(['write', 'polish', 'formal', 'shorter', 'simpler', 'warmer']).default('write'),
     today: ymd.optional(),
@@ -314,7 +336,7 @@ r.post('/write', requirePerm('leave', 'create'), async (req, res) => {
     warmer: 'Make it warmer and friendlier, still polite and professional.',
   }[style]
   const out = await aiGenerate(
-    `An employee is writing a ${kind} request to their manager. From their text below, write:
+    `An employee is writing a ${KIND[kind]} request to their manager. From their text below, write:
 1. "subject": a short, clear email subject (max 8 words, no quotes, no trailing period), e.g. "Leave request for my sister's wedding".
 2. "body": the letter body. ${HOW} Use only facts from the note${details ? ' and the request details' : ''}. Do not invent reasons, places, names, promises (like covering work or handing over tasks) or anything the note does not say. Include the dates or times from the request details. If the note has a date that does not exist (like "Dec 56" or "Nov 89"), leave it out of the letter completely. No greeting and no sign-off.
 ${details ? `
@@ -323,11 +345,13 @@ Request details: ${details}
 Text:
 ${text}
 
-${guess ? (kind === 'leave'
+${guess ? (kind === 'wfh'
+    ? `3. "from_date" and "to_date": the work-from-home dates as YYYY-MM-DD if the note says or implies them (today is ${wd} ${today}). One day has from_date = to_date. null if not given or the date does not exist — never guess a correction.`
+    : kind === 'leave'
     ? `3. "leave_type_id": the id of the leave type that fits best, from: ${types.map(t => `${t.id} = ${t.name}`).join('; ')}. Sudden, unplanned or urgent things (illness today, accident, a death, a hospital emergency) are Emergency; planned things are Casual. null if unsure.
 4. "from_date" and "to_date": the leave dates as YYYY-MM-DD if the note says or implies them (today is ${wd} ${today}; "tomorrow", "next Monday", "3 days from Friday" etc.). A one-day leave has from_date = to_date. null if the note gives no date, or a date that does not exist (like "Dec 56" or "Nov 89") — never guess a correction.`
     : `3. "date" (YYYY-MM-DD), "start_time" and "end_time" (24-hour HH:MM) of the permission if the note says or implies them (today is ${wd} ${today}). null for anything not given.`) : ''}
-Reply with JSON only: {"subject":"...","body":"..."${guess ? (kind === 'leave' ? ',"leave_type_id":null,"from_date":null,"to_date":null' : ',"date":null,"start_time":null,"end_time":null') : ''}}`)
+Reply with JSON only: {"subject":"...","body":"..."${guess ? (kind === 'wfh' ? ',"from_date":null,"to_date":null' : kind === 'leave' ? ',"leave_type_id":null,"from_date":null,"to_date":null' : ',"date":null,"start_time":null,"end_time":null') : ''}}`)
   if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
   let j = null
   try { j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)) } catch { /* below */ }
@@ -340,9 +364,9 @@ Reply with JSON only: {"subject":"...","body":"..."${guess ? (kind === 'leave' ?
     return !isNaN(d) && d.toISOString().slice(0, 10) === v && v >= today && v <= lastDay ? v : null
   }
   const T = v => (/^([01]\d|2[0-3]):[0-5]\d$/.test(v || '') ? v : null)
-  const facts = !guess ? {} : kind === 'leave'
+  const facts = !guess ? {} : kind !== 'permission'
     ? (() => { const from = D(j.from_date), to = D(j.to_date)
-        return { leave_type_id: types.some(t => t.id === Number(j.leave_type_id)) ? Number(j.leave_type_id) : null,
+        return { ...(kind === 'leave' && { leave_type_id: types.some(t => t.id === Number(j.leave_type_id)) ? Number(j.leave_type_id) : null }),
           from_date: from, to_date: from ? (to && to >= from ? to : from) : null } })()
     : (() => { const st = T(j.start_time), et = T(j.end_time)
         return { date: D(j.date), start_time: st, end_time: st && et && et > st ? et : null } })()

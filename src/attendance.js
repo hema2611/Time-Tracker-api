@@ -194,7 +194,24 @@ export async function dayFor(userId, date) {
   if (day.manual?.flags) day.flags.push(...day.manual.flags)
   day.official = officialTimes(day)
   Object.assign(day, agentDetails(events, day))
+  if ((await wfhDates(userId, date, date)).has(date)) markWfh(day)
   return day
+}
+
+// Approved work-from-home days (office dates) for one person in from..to.
+export async function wfhDates(userId, from, to) {
+  const rows = await query(
+    "SELECT from_date, to_date FROM leave_requests WHERE user_id = ? AND type = 'wfh' AND status = 'approved' AND from_date <= ? AND to_date >= ?", [userId, to, from])
+  const out = new Set()
+  for (const r of rows) for (let d = String(r.from_date).slice(0, 10); d <= String(r.to_date).slice(0, 10); d = new Date(Date.parse(d + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10)) out.add(d)
+  return out
+}
+// An approved WFH day: working away from the office is expected, so say "Work from home" instead of
+// "Remote" and drop the home-and-office network hint.
+function markWfh(day) {
+  day.wfh = true
+  for (const p of [day.location?.in, day.location?.out, day.manual?.in, day.manual?.out]) if (p && p.place !== 'Office') { p.place = 'Work from home'; p.label = null }
+  if (day.flags) day.flags = day.flags.filter(f => f.code !== 'many_networks')
 }
 
 // What the desktop agent shows its user, so the web page matches it:
@@ -468,12 +485,14 @@ export async function rangeFor(userId, from, to) {
   const manual = await manualBetween(userId, start, end)
   // A day with only a phone check-in (PC never on) is still a day to report.
   const dates = [...new Set([...Object.keys(byDay), ...Object.keys(manual)])].sort()
+  const wfh = await wfhDates(userId, from, to)
   return dates.map(date => {
     const evs = withCheckouts(byDay[date] || [], manual[date], dayBounds(date)[1])
     const day = buildDay(evs, { dayEnd: dayBounds(date)[1] })
     day.location = locationOf(evs, day, offices)
     day.manual = manualSummary(manual[date], day, offices, dayBounds(date)[1], Date.now(), byDay[date] || [])
     const flagCount = patternFlags(evs, day).flags.length + (day.manual?.flags.length || 0) // quick checks only (no extra queries)
+    if (wfh.has(date)) markWfh(day)
     return { date, ...day, official: officialTimes(day), flagCount }
   })
 }
