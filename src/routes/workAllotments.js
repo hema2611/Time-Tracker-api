@@ -477,10 +477,8 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
     .filter(t => !projectsInToday.has(t.project_id))
     .map(t => ({ ...t, timer_state: ticketTimers.get(t.id) || 'idle', seconds: ticketSecs.get(t.id) || 0 }))
 
-  // Can self-allot if any assigned project is not yet in today's allotments
-  const myProjects = await query(MY_PROJECTS, [empId, empId])
-  const todayPids = new Set(todayItems.map(i => i.project_id))
-  const canSelfAllot = myProjects.some(p => !todayPids.has(p.id))
+  // Can self-allot whenever they have any project (a project can be added again the same day).
+  const canSelfAllot = (await query(MY_PROJECTS, [empId, empId])).length > 0
 
   // Status-tab counts for what this scope actually shows (overdue scope counts its own list).
   const counts = { not_started: 0, in_progress: 0, dev_completed: 0, in_testing: 0, returned: 0, completed: 0 }
@@ -580,15 +578,8 @@ const MY_PROJECTS = `SELECT p.id, p.name, p.client_name FROM project_master p
 r.get('/self/options', requirePerm('work_allotment', 'view'), async (req, res) => {
   const me = await myself(req)
   const all = await query(MY_PROJECTS, [me.id, me.id])
-  // Filter out projects already self-allotted today
-  const usedRows = all.length ? await query(
-    `SELECT DISTINCT i.project_id FROM work_allotments a
-       JOIN work_allotment_items i ON i.allotment_id = a.id
-       JOIN work_allotment_members m ON m.item_id = i.id
-      WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY}`, [me.id]) : []
-  const usedPids = new Set(usedRows.map(r => r.project_id))
-  // Testers add each testing task from the queue's New task (no per-project Add task there), so a project can repeat.
-  const remaining = isQaUser(req) ? all : all.filter(p => !usedPids.has(p.id))
+  // Any project can be allotted again the same day (no one-project-per-day rule).
+  const remaining = all
   // any_assigned lets the form tell "you have no projects" apart from "all already added today".
   res.json({ department_id: me.department_id, department_label: me.department_name || null, projects: remaining, any_assigned: all.length > 0 })
 })
@@ -613,15 +604,6 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   const allowed = new Set((await query(MY_PROJECTS, [me.id, me.id])).map(p => p.id))
   if (b.items.some(i => !allowed.has(i.project_id))) throw fail(403, 'You can allot yourself only projects assigned to you.')
   if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice.')
-  // Check only specific projects, not all — allows multiple self-allotments per day for different projects
-  const pids = b.items.map(i => i.project_id)
-  const existing = pids.length ? await query(
-    `SELECT DISTINCT i.project_id FROM work_allotments a
-       JOIN work_allotment_items i ON i.allotment_id = a.id
-       JOIN work_allotment_members m ON m.item_id = i.id
-      WHERE m.employee_id = ? AND ${LOCAL('a.created_at')} = ${TODAY} AND i.project_id IN (${pids.map(() => '?').join(',')})`,
-    [me.id, ...pids]) : []
-  if (existing.length && !isQaUser(req)) throw fail(409, 'One of these projects is already in your work for today.')
   const id = await transaction(async tx => {
     const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
     await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id], works: i.works.map(w => ({ ...w, assignees: [me.id], by: me.id })) })) })
