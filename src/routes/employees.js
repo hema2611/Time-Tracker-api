@@ -135,7 +135,10 @@ r.put('/me', async (req, res) => {
     await db.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [body.name, body.email, req.user.id])
     await audit(db, req, 'profile_updated', 'employee', emp.id, {})
   })
-  res.json({ ok: true })
+  // A changed email gets the same login PIN, so the person can sign in with the new address.
+  const moved = String(req.user.email || '').trim().toLowerCase() !== String(body.email).trim().toLowerCase()
+  const pin = moved && emp.login_pin ? { mailed: await mailPin({ name: body.name, email: body.email }, emp.login_pin) } : null
+  res.json({ ok: true, pin })
 })
 r.post('/me/photo', upload.single('file'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No file received.' })
