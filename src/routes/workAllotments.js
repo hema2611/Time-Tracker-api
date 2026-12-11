@@ -605,9 +605,29 @@ r.post('/self', requirePerm('work_allotment', 'view'), async (req, res) => {
   if (b.items.some(i => !allowed.has(i.project_id))) throw fail(403, 'You can allot yourself only projects assigned to you.')
   if (new Set(b.items.map(i => i.project_id)).size !== b.items.length) throw fail(400, 'The same project is picked twice.')
   const id = await transaction(async tx => {
-    const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
-    await save(tx, insertId, { items: b.items.map(i => ({ ...i, employee_ids: [me.id], works: i.works.map(w => ({ ...w, assignees: [me.id], by: me.id })) })) })
-    return insertId
+    // A project already in this person's work today gets the new tasks added to it (one allotment per project
+    // per day keeps its ticket time in one place); only projects not there yet make a new allotment.
+    const pids = b.items.map(i => i.project_id)
+    const have = await tx.query(
+      `SELECT i.id, i.project_id, i.works, a.id AS allotment_id FROM work_allotments a
+         JOIN work_allotment_items i ON i.allotment_id = a.id
+         JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
+        WHERE ${LOCAL('a.created_at')} = ${TODAY} AND i.project_id IN (${pids.map(() => '?').join(',')})`, [me.id, ...pids])
+    const existing = new Map(have.map(h => [h.project_id, h]))
+    let lastId = null
+    for (const it of b.items.filter(i => existing.has(i.project_id))) {
+      const h = existing.get(it.project_id)
+      const added = it.works.map(w => ({ id: newId(), text: w.text, priority: w.priority ?? null, assignees: [me.id], by: me.id }))
+      await tx.query('UPDATE work_allotment_items SET works = ? WHERE id = ?', [serializeWorks([...normalizeWorks(h.works), ...added]), h.id])
+      lastId = h.allotment_id
+    }
+    const fresh = b.items.filter(i => !existing.has(i.project_id))
+    if (fresh.length) {
+      const { insertId } = await tx.query('INSERT INTO work_allotments (department_id, created_by, self_allotted) VALUES (?, ?, 1)', [me.department_id, req.user.id])
+      await save(tx, insertId, { items: fresh.map(i => ({ ...i, employee_ids: [me.id], works: i.works.map(w => ({ ...w, assignees: [me.id], by: me.id })) })) })
+      lastId = insertId
+    }
+    return lastId
   })
   res.status(201).json({ id })
 })
