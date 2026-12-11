@@ -619,8 +619,9 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
   if (devOnly) {
     if (!['in_progress', 'dev_completed', 'in_testing'].includes(status))
       throw fail(403, 'You can mark a ticket developer-completed and move it to testing; the testing team marks it completed and the client closes it.')
-    if (status === 'in_testing' && t.status !== 'dev_completed')
-      throw fail(409, 'Mark the ticket completed first, then move it to testing.')
+    // Moving to testing means the dev work is done; Mark completed first is optional.
+    if (status === 'in_testing' && !['open', 'in_progress', 'dev_completed'].includes(t.status))
+      throw fail(409, 'Only a ticket being worked on can be moved to testing.')
   }
   if (t.status === status) return res.json({ ok: true, stopped_timers: 0 })
   let stopped = 0

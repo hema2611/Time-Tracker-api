@@ -919,8 +919,8 @@ r.post('/items/:iid/tasks/:wid/status', requirePerm('work_allotment', 'view'), a
       if (qa) await setTaskStatus(tx, { itemId: iid, wid, status: 'completed', userId: uid, tester: uid, assignees: effAssignees })
       else await setTaskStatus(tx, { itemId: iid, wid, status: 'dev_completed', userId: uid })
     } else if (action === 'to_testing') {
-      // Strict order: a task must be developer-completed before it can be sent to testing.
-      if (from !== 'dev_completed') throw fail(409, 'Mark the task completed first, then move it to testing.')
+      // Moving to testing means the dev work is done; Mark completed first is optional.
+      if (!['not_started', 'in_progress', 'returned', 'dev_completed'].includes(from)) throw fail(409, 'Only a task you are working on can be moved to testing.')
       await stopTimers(tx)
       await setTaskStatus(tx, { itemId: iid, wid, status: 'in_testing', userId: uid })
     } else if (action === 'reopen') {
