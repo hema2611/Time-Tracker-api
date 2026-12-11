@@ -12,6 +12,7 @@ import agentRoutes from './routes/agent.js'
 import attendanceRoutes from './routes/attendance.js'
 import pushRoutes from './routes/push.js'
 import badgeRoutes from './routes/badges.js'
+import notificationRoutes from './routes/notifications.js'
 import siteRuleRoutes from './routes/siteRules.js'
 import officeNetworkRoutes from './routes/officeNetworks.js'
 import roleRoutes from './routes/roles.js'
@@ -31,6 +32,7 @@ import { closeStaleTimers, closeStaleTimersSoon } from './closeStaleTimers.js'
 import { sendCelebrations } from './celebrations.js'
 import eodRoutes from './routes/eods.js'
 import { autoSubmitEodsSoon, autoSubmitEods, sendEodDigest } from './eodAuto.js'
+import { runReminders, runRemindersSoon } from './reminders.js'
 
 const app = express()
 app.set('trust proxy', 1)
@@ -40,6 +42,7 @@ app.use(cookieParser())
 // The desktop agent uses a device token, not the browser cookie, so it is mounted before the CSRF header check.
 app.use('/api', closeStaleTimersSoon) // no timer keeps running past midnight or on a switched-off PC
 app.use('/api', autoSubmitEodsSoon) // saved EODs go in once the person's day is over (see eodAuto.js)
+app.use('/api', runRemindersSoon) // check-in / EOD / approval reminders (see reminders.js)
 app.use('/api/agent', agentRoutes)
 
 app.get('/api/health', (req, res) => res.json({ ok: true }))
@@ -84,6 +87,7 @@ app.use('/api/tickets', requireAuth, ticketRoutes)
 app.use('/api/attendance', requireAuth, attendanceRoutes)
 app.use('/api/push', requireAuth, pushRoutes)
 app.use('/api/badges', requireAuth, badgeRoutes)
+app.use('/api/notifications', requireAuth, notificationRoutes)
 app.use('/api/site-rules', requireAuth, siteRuleRoutes)
 app.use('/api/office-networks', requireAuth, officeNetworkRoutes)
 
@@ -115,7 +119,7 @@ if (!process.env.VERCEL) {
   // Greetings: checked hourly; each one goes out once, from 9 AM office time.
   const greet = () => { sendCelebrations().catch(e => console.error('celebrations error:', e)); sendEodDigest().catch(e => console.error('eod digest error:', e)) }
   greet(); setInterval(greet, 60 * 60 * 1000)
-  setInterval(() => { closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)); autoSubmitEods().catch(e => console.error('eod auto-submit error:', e)) }, 5 * 60 * 1000)
+  setInterval(() => { closeStaleTimers().catch(e => console.error('closeStaleTimers error:', e)); autoSubmitEods().catch(e => console.error('eod auto-submit error:', e)); runReminders().catch(e => console.error('reminders error:', e)) }, 5 * 60 * 1000)
   })
   // Live push to the desktop agents (instant sign-out when an admin logs a computer out).
   import('./agentSockets.js').then(m => m.attach(server))

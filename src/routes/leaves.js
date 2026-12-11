@@ -5,6 +5,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import { query, transaction } from '../db.js'
+import { notify, adminIds } from '../notify.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { aiGenerate } from '../aiHelper.js'
@@ -75,8 +76,8 @@ async function balances(db, userId, year) {
 }
 
 // Checks a leave request and returns its working-day count and the balance it leaves.
-async function checkLeave(db, userId, from, to, typeId) {
-  if (from < officeNow().date) throw fail(400, 'Leave cannot start in the past. Pick today or a later date.')
+async function checkLeave(db, userId, from, to, typeId, past = false) {
+  if (!past && from < officeNow().date) throw fail(400, 'Leave cannot start in the past. Pick today or a later date.')
   if (to < from) throw fail(400, 'The "to" date must be the same as or after the "from" date.')
   if (from.slice(0, 4) !== to.slice(0, 4)) throw fail(400, 'A leave cannot cross into the next year. Apply for each year separately.')
   const span = (Date.parse(to) - Date.parse(from)) / 86400000 + 1
@@ -297,6 +298,8 @@ r.post('/', requirePerm('leave', 'create'), async (req, res) => {
   const mailed = await mailAdminsForApproval(req.user.id, b.type !== 'permission'
     ? { ...b, days: out.days, leave_type: out.leave_type }
     : { ...b, from_date: b.date, to_date: b.date, minutes: out.minutes }).catch(e => { console.error('leave approval mail:', e.message); return 0 })
+  const what = b.type === 'permission' ? `permission on ${b.date}` : `${b.type === 'wfh' ? 'work from home' : (out.leave_type || 'leave')} ${b.from_date} – ${b.to_date} (${out.days} day${out.days > 1 ? 's' : ''})`
+  notify(await adminIds(), { title: `${b.type === 'permission' ? 'Permission' : b.type === 'wfh' ? 'WFH' : 'Leave'} request`, body: `${req.user.name} requests ${what}`, url: '/leave' }, req.user.id)
   res.status(201).json({ ...out, adminsMailed: mailed })
 })
 
@@ -377,7 +380,7 @@ Reply with JSON only: {"subject":"...","body":"..."${guess ? (kind === 'wfh' ? '
 // Someone with edit access can cancel a teammate's pending or approved request (recorded as theirs).
 r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
   const note = z.object({ note: z.string().trim().max(255).optional() }).parse(req.body || {}).note || null
-  const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
+  const [x] = await query('SELECT id, user_id, type, status FROM leave_requests WHERE id = ?', [req.params.id])
   const editor = isManager(req)
   const own = x && x.user_id === req.user.id
   if (!x || (!own && !editor)) return res.status(404).json({ error: 'Request not found.' })
@@ -389,18 +392,48 @@ r.post('/:id/cancel', requirePerm('leave', 'view'), async (req, res) => {
   if (!['pending', 'approved'].includes(x.status)) return res.status(409).json({ error: `This request is already ${x.status}.` })
   await query("UPDATE leave_requests SET status = 'cancelled', decided_by = ?, decided_at = NOW(), decision_note = ? WHERE id = ?",
     [req.user.id, note, x.id])
+  notify([x.user_id], { title: 'Request cancelled', body: `${req.user.name} cancelled your ${x.type} request${note ? `: ${note}` : ''}`, url: '/leave' }, req.user.id)
   res.json({ ok: true })
+})
+
+// Record a leave someone already took (needs edit): past or today only, saved as approved straight away.
+// For absences told in person or not told at all. Counts against the balance even past the quota (the days were taken).
+r.get('/people', requirePerm('leave', 'edit'), async (req, res) => {
+  res.json({ people: await query("SELECT e.user_id AS id, e.name, e.emp_no FROM employees e WHERE e.user_id IS NOT NULL AND e.status NOT IN ('resigned','terminated','inactive') AND NOT EXISTS (SELECT 1 FROM users au WHERE au.id = e.user_id AND au.role = 'admin') ORDER BY e.name") })
+})
+r.post('/record', requirePerm('leave', 'edit'), async (req, res) => {
+  const b = z.object({ user_id: z.coerce.number().int().positive({ message: 'Pick a person.' }), leave_type_id: z.coerce.number().int().positive({ message: 'Pick a leave type.' }),
+    from_date: ymd, to_date: ymd, notice: z.enum(['informed', 'uninformed']), reason: z.string().trim().max(3000).optional() }).parse(req.body)
+  if (b.user_id === req.user.id && !isAdmin(req)) throw fail(403, 'You cannot record leave for yourself.')
+  if (b.to_date > officeNow().date) throw fail(400, 'Only past dates or today. For future dates the person applies as usual.')
+  const [u] = await query('SELECT name FROM users WHERE id = ?', [b.user_id])
+  if (!u) throw fail(404, 'Person not found.')
+  const subject = b.notice === 'informed' ? 'Leave informed in person' : 'Uninformed leave'
+  const out = await transaction(async tx => {
+    await tx.query('SELECT id FROM users WHERE id = ? FOR UPDATE', [b.user_id])
+    const c = await checkLeave(tx, b.user_id, b.from_date, b.to_date, b.leave_type_id, true)
+    await assertNoOverlap(tx, b.user_id, b.from_date, b.to_date)
+    const { insertId } = await tx.query(
+      `INSERT INTO leave_requests (user_id, type, leave_type_id, from_date, to_date, days, subject, reason, status, decided_by, decided_at, decision_note)
+       VALUES (?, 'leave', ?, ?, ?, ?, ?, ?, 'approved', ?, NOW(), ?)`,
+      [b.user_id, b.leave_type_id, b.from_date, b.to_date, c.days, subject, b.reason || subject, req.user.id, `Recorded by ${req.user.name}`])
+    return { id: insertId, days: c.days, leave_type: c.leave_type }
+  })
+  notify([b.user_id], { title: 'Leave recorded', body: `${req.user.name} recorded ${out.leave_type} for ${b.from_date}${b.to_date !== b.from_date ? ` – ${b.to_date}` : ''} (${subject.toLowerCase()})`, url: '/leave' }, req.user.id)
+  res.status(201).json(out)
 })
 
 // Approve or reject (needs edit). Nobody decides their own request except an admin.
 r.post('/:id/decision', requirePerm('leave', 'edit'), async (req, res) => {
   const b = z.object({ status: z.enum(['approved', 'rejected']), note: z.string().trim().max(255).optional() }).parse(req.body)
-  const [x] = await query('SELECT id, user_id, status FROM leave_requests WHERE id = ?', [req.params.id])
+  const [x] = await query('SELECT id, user_id, type, status, from_date, to_date FROM leave_requests WHERE id = ?', [req.params.id])
   if (!x) return res.status(404).json({ error: 'Request not found.' })
   if (x.user_id === req.user.id && req.user.role !== 'admin') return res.status(403).json({ error: 'You cannot approve or reject your own request.' })
   if (x.status !== 'pending') return res.status(409).json({ error: `This request is already ${x.status}.` })
   await query('UPDATE leave_requests SET status = ?, decided_by = ?, decided_at = NOW(), decision_note = ? WHERE id = ?',
     [b.status, req.user.id, b.note || null, x.id])
+  const kind = x.type === 'permission' ? 'Permission' : x.type === 'wfh' ? 'Work from home' : 'Leave'
+  notify([x.user_id], { title: `${kind} ${b.status} ${b.status === 'approved' ? '✅' : ''}`.trim(), body: `${req.user.name} ${b.status} your ${kind.toLowerCase()} for ${x.from_date}${x.to_date !== x.from_date ? ` – ${x.to_date}` : ''}${b.note ? `: ${b.note}` : ''}`, url: '/leave' }, req.user.id)
   res.json({ ok: true })
 })
 

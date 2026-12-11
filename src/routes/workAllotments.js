@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { Router } from 'express'
 import { z } from 'zod'
 import { query, transaction } from '../db.js'
+import { notify, qaIds, userIdsOfEmployees } from '../notify.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { allotState, closeOpen, stopAllTimers } from '../allotTimer.js'
@@ -559,6 +560,10 @@ r.post('/', requirePerm('work_allotment', 'create'), async (req, res) => {
     await save(tx, insertId, b)
     return insertId
   })
+  const people = await query(
+    `SELECT DISTINCT e.user_id FROM work_allotment_items i JOIN work_allotment_members m ON m.item_id = i.id
+       JOIN employees e ON e.id = m.employee_id WHERE i.allotment_id = ? AND e.user_id IS NOT NULL`, [id])
+  notify(people.map(p => p.user_id), { title: 'New work allotted', body: `${req.user.name} allotted you new work. Open My Tasks to start.`, url: '/my-tasks' }, req.user.id)
   res.status(201).json({ id })
 })
 
@@ -685,10 +690,17 @@ r.put('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, res
   const b = body.parse(req.body)
   const a = await assertCanChange(req, req.params.id)
   b.department_id = await pickDepartment(b)
+  const before = await workByPerson(a.id)
   await transaction(async tx => {
     await tx.query('UPDATE work_allotments SET department_id = ? WHERE id = ?', [b.department_id, a.id])
     await save(tx, a.id, b)
   })
+  // Tell only the people whose work actually changed: newly added, or their projects / tasks edited.
+  const after = await workByPerson(a.id)
+  const added = [...after.keys()].filter(u => !before.has(u))
+  const changed = [...after.keys()].filter(u => before.has(u) && before.get(u) !== after.get(u))
+  notify(added, { title: 'New work allotted', body: `${req.user.name} allotted you new work. Open My Tasks to start.`, url: '/my-tasks' }, req.user.id)
+  notify(changed, { title: 'Your work was updated', body: `${req.user.name} changed the work allotted to you.`, url: '/my-tasks' }, req.user.id)
   res.json({ ok: true })
 })
 
@@ -717,6 +729,20 @@ r.delete('/:id', requirePerm('work_allotment', ['create', 'edit']), async (req, 
   await query('DELETE FROM work_allotments WHERE id = ?', [a.id])
   res.json({ ok: true })
 })
+
+// user_id → a fingerprint of the work one allotment gives that person (projects + their tasks), to spot edits.
+async function workByPerson(aid) {
+  const rows = await query(
+    `SELECT i.project_id, i.works, e.id AS emp_id, e.user_id FROM work_allotment_items i
+       JOIN work_allotment_members m ON m.item_id = i.id JOIN employees e ON e.id = m.employee_id
+      WHERE i.allotment_id = ? AND e.user_id IS NOT NULL ORDER BY i.project_id`, [aid])
+  const out = new Map()
+  for (const r of rows) {
+    const mine = normalizeWorks(r.works).filter(w => assigned(w, r.emp_id)).map(w => [w.id, w.text, w.priority])
+    out.set(r.user_id, (out.get(r.user_id) || '') + JSON.stringify([r.project_id, mine]))
+  }
+  return out
+}
 
 // ---- Task-level timer ----
 // Is the signed-in person on this allotted project today?
@@ -938,6 +964,10 @@ r.post('/items/:iid/tasks/:wid/status', requirePerm('work_allotment', 'view'), a
       await setTaskStatus(tx, { itemId: iid, wid, status: 'closed', userId: uid, tester: uid, assignees: effAssignees })
     }
   })
+  // Pipeline notifications: to testing → testing team; passed / returned → the developers.
+  if (action === 'to_testing') notify(await qaIds(), { title: 'Ready for testing', body: `${task.text} (from ${req.user.name})`, url: '/testing-queue' }, uid)
+  else if (action === 'qa_return') notify(await userIdsOfEmployees(effAssignees), { title: 'Returned from testing', body: `"${task.text}": ${reason}`, url: '/my-tasks' }, uid)
+  else if (action === 'qa_complete') notify(await userIdsOfEmployees(effAssignees), { title: 'Passed testing ✅', body: `"${task.text}" was passed by ${req.user.name}`, url: '/my-tasks' }, uid)
   res.json({ ok: true, status: from })
 })
 

@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { query, transaction } from '../db.js'
+import { notify, adminIds } from '../notify.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { saveUpload, isRemote } from '../storage.js'
@@ -110,6 +111,7 @@ r.post('/', requirePerm('reimbursements', 'create'), receive, async (req, res) =
       }
       return insertId
     })
+    notify(await adminIds(), { title: 'New claim', body: `${req.user.name} claimed ₹${req.body.amount}: ${req.body.title}`, url: '/reimbursements' }, req.user.id)
     res.status(201).json({ id })
   } catch (e) { removeUploaded(req.files); throw e }
 })
@@ -153,6 +155,7 @@ r.post('/:id/status', requirePerm('reimbursements', 'edit'), async (req, res) =>
   if (x.user_id === req.user.id && req.user.role !== 'admin') return res.status(403).json({ error: 'You cannot change the status of your own claim.' })
   if (x.status === 'cancelled') return res.status(409).json({ error: 'This claim was cancelled.' })
   await query('UPDATE reimbursements SET status = ?, decided_by = ?, decided_at = NOW(), decision_note = ? WHERE id = ?', [b.status, req.user.id, b.note || null, x.id])
+  notify([x.user_id], { title: `Claim ${{ unpaid: 'unpaid', pending: 'pending', hold: 'on hold', paid: 'paid ✅' }[b.status]}`, body: `Your claim is now ${b.status}${b.note ? `: ${b.note}` : ''}`, url: '/reimbursements' }, req.user.id)
   res.json({ ok: true })
 })
 

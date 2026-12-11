@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { query, transaction } from '../db.js'
+import { notify, qaIds, userIdsOfEmployees } from '../notify.js'
 import { requirePerm } from '../middleware/permissions.js'
 import config from '../config.js'
 import { officeToday, officeDateSql } from '../officeTime.js'
@@ -210,9 +211,13 @@ async function setAssignees(tx, ticketId, empIds) {
   }
 }
 
+// User ids of a ticket's assignees (for notifications).
+const ticketPeople = async id => (await query('SELECT e.user_id FROM ticket_assignees a JOIN employees e ON e.id = a.employee_id WHERE a.ticket_id = ? AND e.user_id IS NOT NULL', [id])).map(r => r.user_id)
+
 // Email the given employees that a ticket was assigned to them (non-blocking; never throws).
-async function notifyAssignees(ticketMeta, project, empIds, assignedBy) {
+async function notifyAssignees(ticketMeta, project, empIds, assignedBy, actorId = null) {
   if (!empIds?.length) return
+  notify(await userIdsOfEmployees(empIds), { title: 'New ticket assigned', body: `${assignedBy} assigned you ${ticketMeta.ticket_no}: ${ticketMeta.title}`, url: `/tickets/${ticketMeta.id}` }, actorId)
   const recipients = await query(
     `SELECT u.email FROM employees e JOIN users u ON u.id = e.user_id WHERE ${inList(empIds)} AND u.email IS NOT NULL AND u.email <> '' AND u.status = 'active'`, empIds)
   if (recipients.length) mailTicketAssigned({ ticket: ticketMeta, project, assignedBy, recipients }).catch(() => {})
@@ -450,7 +455,7 @@ r.post('/', requirePerm('tickets', 'create'), receiveCreate, async (req, res) =>
       mailNewWorkApproval({ ticket: ticketMeta, project: out.project, raisedBy: req.user.name, admins }).catch(() => {})
     }
     // Email assignees now — UNLESS it's awaiting approval. New-work assignees are told only once an admin approves.
-    if (out.approval !== 'pending') notifyAssignees(ticketMeta, out.project, out.assignee_ids, req.user.name).catch(() => {})
+    if (out.approval !== 'pending') notifyAssignees(ticketMeta, out.project, out.assignee_ids, req.user.name, req.user.id).catch(() => {})
     res.status(201).json({ id: out.id, ticket_no: out.ticket_no })
   } catch (e) { dropFiles(attFiles); dropVoice(voiceFiles); throw e }
 })
@@ -469,7 +474,7 @@ r.post('/:id/assign-me', requirePerm('tickets', 'view'), async (req, res) => {
   })
   // The usual assignment email, to themselves.
   const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
-  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, [me], req.user.name).catch(() => {})
+  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, [me], req.user.name, req.user.id).catch(() => {})
   res.json({ ok: true })
 })
 
@@ -485,7 +490,7 @@ r.post('/:id/assignees', requirePerm('tickets', 'view'), async (req, res) => {
   })
   const added = employee_ids.filter(id => !before.includes(id))
   const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
-  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, added, req.user.name).catch(() => {})
+  if (t.approval !== 'pending') notifyAssignees({ id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }, proj, added, req.user.name, req.user.id).catch(() => {})
   res.json({ ok: true })
 })
 
@@ -596,7 +601,7 @@ r.put('/:id', requirePerm('tickets', 'view'), async (req, res) => {
   }
   // Newly assigned people get a mail with the ticket link — unless it's still awaiting approval
   // (new-work assignees are told only once approved).
-  if (approval !== 'pending') notifyAssignees(ticketMeta, proj, added, req.user.name).catch(() => {})
+  if (approval !== 'pending') notifyAssignees(ticketMeta, proj, added, req.user.name, req.user.id).catch(() => {})
   res.json({ ok: true })
 })
 
@@ -643,6 +648,13 @@ r.post('/:id/status', requirePerm('tickets', 'view'), async (req, res) => {
     }
     stopped = active.length
   })
+  // Moved to testing → the testing team picks it up; any other change → the assignees and whoever raised it.
+  const link = `/tickets/${t.id}`
+  if (status === 'in_testing') notify(await qaIds(), { title: 'Ready for testing', body: `${t.ticket_no}: ${t.title} (from ${req.user.name})`, url: link }, req.user.id)
+  // A client who raised it hears only about delivery, never the internal steps.
+  const [raiser] = await query("SELECT role FROM users WHERE id = ?", [t.created_by])
+  const tellRaiser = raiser?.role !== "client" || ["completed", "closed"].includes(status)
+  if (status !== "in_testing") notify([...(await ticketPeople(t.id)), ...(tellRaiser ? [t.created_by] : [])], { title: `${t.ticket_no} is ${LABEL[status]}`, body: `${req.user.name} moved "${t.title}" to ${LABEL[status]}${note ? `: ${note}` : ''}`, url: link }, req.user.id)
   return res.json({ ok: true, stopped_timers: stopped })
 })
 
@@ -744,7 +756,7 @@ r.post('/:id/approve', requirePerm('tickets', 'view'), async (req, res) => {
   const assignees = (await query('SELECT employee_id FROM ticket_assignees WHERE ticket_id = ?', [t.id])).map(r => r.employee_id)
   const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [t.project_id])
   const ticketMeta = { id: t.id, ticket_no: t.ticket_no, title: t.title, type: t.type, priority: t.priority, description: t.description }
-  notifyAssignees(ticketMeta, proj, assignees, req.user.name).catch(() => {})
+  notifyAssignees(ticketMeta, proj, assignees, req.user.name, req.user.id).catch(() => {})
   res.json({ ok: true })
 })
 
@@ -796,6 +808,7 @@ r.post('/:id/comments', requirePerm('tickets', 'view'), async (req, res) => {
   const { body } = z.object({ body: z.string().trim().min(1, 'Write a comment.').max(5000) }).parse(req.body)
   const t = await getTicket(req.params.id, req)
   const { insertId } = await query('INSERT INTO ticket_comments (ticket_id, user_id, body) VALUES (?, ?, ?)', [t.id, req.user.id, body])
+  notify([...(await ticketPeople(t.id)), t.created_by], { title: `New comment on ${t.ticket_no}`, body: `${req.user.name}: ${body.slice(0, 120)}`, url: `/tickets/${t.id}` }, req.user.id)
   res.status(201).json({ id: insertId })
 })
 
