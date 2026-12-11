@@ -13,6 +13,7 @@ import attendanceRoutes from './routes/attendance.js'
 import pushRoutes from './routes/push.js'
 import badgeRoutes from './routes/badges.js'
 import notificationRoutes from './routes/notifications.js'
+import emailLogRoutes from './routes/emailLogs.js'
 import siteRuleRoutes from './routes/siteRules.js'
 import officeNetworkRoutes from './routes/officeNetworks.js'
 import roleRoutes from './routes/roles.js'
@@ -88,6 +89,7 @@ app.use('/api/attendance', requireAuth, attendanceRoutes)
 app.use('/api/push', requireAuth, pushRoutes)
 app.use('/api/badges', requireAuth, badgeRoutes)
 app.use('/api/notifications', requireAuth, notificationRoutes)
+app.use('/api/email-logs', requireAuth, emailLogRoutes)
 app.use('/api/site-rules', requireAuth, siteRuleRoutes)
 app.use('/api/office-networks', requireAuth, officeNetworkRoutes)
 
