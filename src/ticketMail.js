@@ -10,7 +10,6 @@ const COMPANY = process.env.COMPANY_NAME || 'ImagiNET Ventures'
 const APP = 'ImagiNET Tracker'
 const webUrl = () => (process.env.WEB_URL || 'https://time-tracker-web-staging.vercel.app').replace(/\/$/, '')
 // For testing, every new-work approval mail is copied here.
-const TEST_CC = 'shakina@imaginetventures.com'
 
 const TYPE_LABEL = { new_work: 'New work', bug: 'Bug', change: 'Change', improvement: 'Improvement', feature: 'Feature', task: 'Task' }
 const PRIO_LABEL = { low: 'Low', medium: 'Medium', high: 'High', critical: 'Critical' }
@@ -99,7 +98,7 @@ export async function mailNewWorkApproval({ ticket, project, raisedBy, admins })
   </td></tr>
 </table></td></tr></table></body></html>`
     const text = `Approval needed — ${ticket.ticket_no}\n\n${ticket.title}\n\nProject: ${project?.name || '—'}\nType: ${TYPE_LABEL[ticket.type] || ticket.type}\nPriority: ${PRIO_LABEL[ticket.priority] || ticket.priority}\nRaised by: ${raisedBy || '—'}\nRaised on: ${when}\n${ticket.description ? `Details: ${ticket.description}\n` : ''}\nThis ticket is marked New work. The assigned team cannot start work until an admin approves it.\n\nReview & approve: ${link}\n\nThis is an automated message from ${APP}.`
-    await sendMail({ to, cc: TEST_CC, subject, html, text, attachments: fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : undefined })
+    await sendMail({ to, subject, html, text, attachments: fs.existsSync(LOGO) ? [{ filename: 'logo.png', path: LOGO, cid: 'logo' }] : undefined })
     return true
   } catch (e) { console.error('new-work mail failed:', e.message); return false }
 }

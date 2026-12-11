@@ -17,7 +17,6 @@ import { mailAssigned } from '../projectMail.js'
 const r = Router()
 const fail = (status, message) => Object.assign(new Error(message), { status })
 // For now, copy every client login PIN to this address for visibility/testing.
-const TEST_CC = 'shakina@imaginetventures.com'
 const opt = max => z.preprocess(v => (v === '' || v == null ? null : v), z.string().trim().max(max).nullable())
 const dial = z.preprocess(v => (v === '' || v == null ? null : v), z.string().regex(/^\+\d{1,4}$/, 'Pick a country code.').nullable())
 const phoneNo = z.preprocess(v => (v === '' || v == null ? null : String(v).replace(/\D/g, '')), z.string().regex(/^\d{4,15}$/, 'Enter a valid contact no.').nullable())
@@ -124,36 +123,38 @@ const save = async (req, id) => {
     fresh = await syncClients(tx, req, id, body.client_emails)
   })
   let pinsMailed = 0
-  if (!req.body?.skip_pin_mail) for (const c of fresh) if (await mailPin(c, c.pin, 'client', { cc: TEST_CC })) pinsMailed++
+  if (!req.body?.skip_pin_mail) for (const c of fresh) if (await mailPin(c, c.pin, 'client')) pinsMailed++
   return { id, newClients: fresh.length, pinsMailed }
 }
 
 r.post('/', requirePerm('projects', 'create'), async (req, res) => res.status(201).json(await save(req, null)))
 r.put('/:id', requirePerm('projects', 'edit'), async (req, res) => res.json({ ok: true, ...(await save(req, Number(req.params.id))) }))
 
-// Email login PINs to a project's clients (all of them, or only body.emails, e.g. the ones just added).
-// A client who already has a PIN keeps it, so a signed-in client is never locked out; only a client
-// without one gets a new PIN. A copy is cc'd to shakina@imaginetventures.com for now.
+// Email login PINs to exactly the addresses listed (body.emails). Nothing is added to the project:
+// each address gets its own email with its own PIN, and no one is copied. An address that already
+// has a login keeps its PIN (a login without one gets a new PIN); an address with no login gets a
+// new client login (not linked to any project) and a new PIN.
 r.post('/:id/resend-client-pins', requirePerm('projects', 'edit'), async (req, res) => {
   const pid = Number(req.params.id)
   const [proj] = await query('SELECT id, name FROM project_master WHERE id = ?', [pid])
   if (!proj) throw fail(404, 'Project not found.')
-  const only = Array.isArray(req.body?.emails) ? req.body.emails.map(e => String(e).trim().toLowerCase()) : []
-  const clients = (await query(
-    `SELECT u.id, u.name, u.email, u.login_pin FROM project_clients pc JOIN users u ON u.id = pc.user_id
-      WHERE pc.project_id = ? AND u.role = 'client' ORDER BY u.email`, [pid]))
-    .filter(c => !only.length || only.includes(String(c.email).toLowerCase()))
-  if (!clients.length) throw fail(404, 'This project has no client logins to send a PIN to.')
+  const { emails } = z.object({ emails: z.array(z.string().trim().toLowerCase().email('Enter valid email addresses.')).min(1, 'Add at least one email.').max(100) }).parse(req.body)
   const mails = await transaction(async tx => {
     const out = []
-    for (const c of clients) {
-      await tx.query("UPDATE users SET status = 'active' WHERE id = ? AND role = 'client'", [c.id])
-      out.push({ ...c, pin: c.login_pin || await setPin(tx, c.id) })
+    for (const email of [...new Set(emails)]) {
+      let [u] = await tx.query('SELECT id, name, email, role, status, login_pin FROM users WHERE email = ?', [email])
+      if (!u) {
+        const { insertId } = await tx.query(
+          "INSERT INTO users (name, email, password_hash, role, status, must_change_password, created_by) VALUES (?, ?, ?, 'client', 'active', 0, ?)",
+          [email.split('@')[0], email, await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 10), req.user.id])
+        u = { id: insertId, name: email.split('@')[0], email }
+      } else if (u.role === 'client' && u.status !== 'active') await tx.query("UPDATE users SET status = 'active' WHERE id = ?", [u.id])
+      out.push({ name: u.name, email: u.email, pin: u.login_pin || await setPin(tx, u.id), why: u.role === 'client' || !u.role ? 'client' : 'new' })
     }
     return out
   })
   let sent = 0
-  for (const m of mails) if (await mailPin({ name: m.name, email: m.email }, m.pin, 'client', { cc: TEST_CC })) sent++
+  for (const m of mails) if (await mailPin({ name: m.name, email: m.email }, m.pin, m.why)) sent++
   res.json({ ok: true, clients: mails.length, sent })
 })
 
