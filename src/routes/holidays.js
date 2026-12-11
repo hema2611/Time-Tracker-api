@@ -3,7 +3,6 @@ import { Router } from 'express'
 import { requireAuth } from '../middleware/auth.js'
 import { requirePerm } from '../middleware/permissions.js'
 import { z } from 'zod'
-import { assertNotPast } from '../officeTime.js'
 import { query } from '../db.js'
 
 const r = Router()
@@ -53,30 +52,21 @@ r.put('/fixed/:key', async (req, res) => {
   res.json({ ok: true })
 })
 
-// Past holidays are read-only.
-async function assertEditable(id) {
-  const [x] = await query('SELECT holiday_date FROM holidays WHERE id = ?', [id])
-  if (x) assertNotPast(x.holiday_date, 'Holidays')
-}
 
 r.post('/', async (req, res) => {
   const b = schema.parse(req.body)
-  assertNotPast(b.holiday_date, 'Holidays')
   const { insertId } = await query('INSERT INTO holidays (holiday_date, name, icon, status) VALUES (?, ?, ?, ?)', [b.holiday_date, b.name, b.icon, b.status])
   res.status(201).json({ id: insertId })
 })
 
 r.put('/:id', async (req, res) => {
   const b = schema.parse(req.body)
-  await assertEditable(req.params.id)
-  assertNotPast(b.holiday_date, 'Holidays')
   const { affectedRows } = await query('UPDATE holidays SET holiday_date = ?, name = ?, icon = ?, status = ? WHERE id = ?', [b.holiday_date, b.name, b.icon, b.status, req.params.id])
   if (!affectedRows) return res.status(404).json({ error: 'Holiday not found.' })
   res.json({ ok: true })
 })
 
 r.delete('/:id', async (req, res) => {
-  await assertEditable(req.params.id)
   const { affectedRows } = await query('DELETE FROM holidays WHERE id = ?', [req.params.id])
   if (!affectedRows) return res.status(404).json({ error: 'Holiday not found.' })
   res.json({ ok: true })
