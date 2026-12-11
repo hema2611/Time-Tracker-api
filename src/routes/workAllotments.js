@@ -908,7 +908,9 @@ r.post('/items/:iid/tasks/:wid/status', requirePerm('work_allotment', 'view'), a
       // must go to testing. It can't be reached from testing/completed/closed.
       if (!['not_started', 'in_progress', 'returned'].includes(from)) throw fail(409, 'Only a task you are working on can be marked completed.')
       await stopTimers(tx)
-      await setTaskStatus(tx, { itemId: iid, wid, status: 'dev_completed', userId: uid })
+      // A tester's own task is finished when they complete it — it does not go through the dev → testing pipeline.
+      if (qa) await setTaskStatus(tx, { itemId: iid, wid, status: 'completed', userId: uid, tester: uid, assignees: effAssignees })
+      else await setTaskStatus(tx, { itemId: iid, wid, status: 'dev_completed', userId: uid })
     } else if (action === 'to_testing') {
       // Strict order: a task must be developer-completed before it can be sent to testing.
       if (from !== 'dev_completed') throw fail(409, 'Mark the task completed first, then move it to testing.')
@@ -961,6 +963,32 @@ r.get('/testing-queue', requirePerm('work_allotment', 'view'), async (req, res) 
       testing_now: open.has(`${r.item_id}:${r.work_id}`),
     }
   }).filter(t => t.text !== '(task)' || true)
+  // The tester's OWN work (self-allotted or given by a lead) sits in the same queue with just two states:
+  // In Testing until they complete it, then Completed. No dev pipeline, so stored states are folded.
+  const [me] = await query('SELECT id FROM employees WHERE user_id = ? LIMIT 1', [req.user.id])
+  const own = me ? await query(
+    `SELECT i.id AS item_id, i.allotment_id, i.project_id, i.works, p.name AS project_name, p.client_name,
+            a.created_at, cu.name AS created_by_name
+       FROM work_allotment_items i
+       JOIN work_allotment_members m ON m.item_id = i.id AND m.employee_id = ?
+       JOIN work_allotments a ON a.id = i.allotment_id
+       JOIN project_master p ON p.id = i.project_id
+       LEFT JOIN users cu ON cu.id = a.created_by
+      ORDER BY a.created_at DESC`, [me.id]) : []
+  const ownSt = new Map((own.length ? await query(
+    `SELECT item_id, work_id, status, moved_at FROM allot_work_status WHERE item_id IN (${own.map(() => '?').join(',')})`,
+    own.map(o => o.item_id)) : []).map(x => [`${x.item_id}:${x.work_id}`, x]))
+  const seen = new Set(tasks.map(t => `${t.item_id}:${t.work_id}`))
+  for (const o of own) for (const w of normalizeWorks(o.works)) {
+    const key = `${o.item_id}:${w.id}`, st = ownSt.get(key)
+    if (seen.has(key) || st?.status === 'closed') continue
+    tasks.push({
+      kind: 'task', mine: true, item_id: o.item_id, work_id: w.id, allotment_id: o.allotment_id, project_id: o.project_id,
+      project_name: o.project_name, client_name: o.client_name, text: w.text || '(task)', priority: w.priority || null,
+      status: ['completed', 'dev_completed'].includes(st?.status) ? 'completed' : 'in_testing',
+      moved_by_name: o.created_by_name, moved_at: st?.moved_at || o.created_at, testing_now: false,
+    })
+  }
   const counts = { in_testing: 0, returned: 0, completed: 0 }
   for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1
   res.json({ tasks, counts })

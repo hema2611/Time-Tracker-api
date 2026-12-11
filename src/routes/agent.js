@@ -197,6 +197,11 @@ r.get('/me', requireDevice, (req, res) =>
 const SECS = col => `SUM(CASE WHEN ${col}.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, ${col}.started_at, NOW()) ELSE ${col}.seconds END)`
 r.get('/active-work', requireDevice, async (req, res) => {
   const uid = req.device.user_id
+  // Testing team (role is_qa): the widget shows the testing-queue count instead of nagging to start a task.
+  const [role] = await query('SELECT r.is_qa FROM employees e LEFT JOIN roles r ON r.id = e.role_id WHERE e.user_id = ? LIMIT 1', [uid])
+  const is_qa = !!role?.is_qa
+  const [tq] = is_qa ? await query("SELECT COUNT(*) AS n FROM allot_work_status WHERE status = 'in_testing'") : [null]
+  const qa = { is_qa, testing_count: is_qa ? Number(tq?.n) || 0 : 0 }
   const eod = await eodToday(uid) // { saved, submitted } today: the widget's EOD reminder
   // Today's time per project (open timers counted up to now).
   const today = await query(
@@ -211,7 +216,7 @@ r.get('/active-work', requireDevice, async (req, res) => {
       WHERE l.user_id = ? AND l.ended_at IS NULL ORDER BY l.started_at DESC LIMIT 1`, [uid])
   if (tix) {
     const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM ticket_time_logs l WHERE l.user_id = ? AND l.ticket_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, tix.id])
-    return res.json({ working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
+    return res.json({ ...qa, working: true, kind: 'ticket', name: `${tix.ticket_no}${tix.title ? ' · ' + tix.title : ''}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
   }
   const run = breakdown.find(b => b.running)
   if (run) {
@@ -223,11 +228,11 @@ r.get('/active-work', requireDevice, async (req, res) => {
     const task = lg && normalizeWorks(lg.works).find(w => w.id === lg.wid)
     if (task) {
       const [ts] = await query(`SELECT ${SECS('l')} AS seconds FROM allot_time_logs l WHERE l.user_id = ? AND l.allotment_id = ? AND l.project_id = ? AND l.work_id = ? AND ${LOCAL('l.started_at')} = ${TODAY}`, [uid, lg.aid, lg.pid, lg.wid])
-      return res.json({ working: true, kind: 'task', name: `${run.name} · ${task.text}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
+      return res.json({ ...qa, working: true, kind: 'task', name: `${run.name} · ${task.text}`, projectSeconds: Number(ts?.seconds) || 0, today: breakdown, eod })
     }
-    return res.json({ working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown, eod })
+    return res.json({ ...qa, working: true, kind: 'project', name: run.name, projectSeconds: run.seconds, today: breakdown, eod })
   }
-  res.json({ working: false, kind: null, name: null, projectSeconds: 0, today: breakdown, eod, paused: await lastPausedTask(uid) })
+  res.json({ ...qa, working: false, kind: null, name: null, projectSeconds: 0, today: breakdown, eod, paused: await lastPausedTask(uid) })
 })
 
 // The task this person last worked on today, now paused OR stopped (from the widget, the portal, or
