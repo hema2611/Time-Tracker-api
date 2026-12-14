@@ -375,6 +375,9 @@ r.get('/', requirePerm('tickets', 'view'), async (req, res) => {
   const rows = await query(
     `SELECT t.id, t.ticket_no, t.source, t.title, t.type, t.priority, t.status, t.reported_by, t.due_date, t.created_at, t.updated_at, t.created_by,
             p.name AS project_name,
+            (SELECT name FROM users WHERE id = t.created_by) AS created_by_name,
+            (SELECT u.name FROM ticket_activity a JOIN users u ON u.id = a.user_id WHERE a.ticket_id = t.id AND a.action = 'status' AND a.detail LIKE 'In Testing →%' ORDER BY a.id DESC LIMIT 1) AS tested_by_name,
+            (SELECT u.name FROM ticket_activity a JOIN users u ON u.id = a.user_id WHERE a.ticket_id = t.id AND a.action = 'status' AND a.detail LIKE CONCAT('%→ ', CASE t.status WHEN 'closed' THEN 'Closed' ELSE 'Completed' END, '%') AND t.status IN ('completed', 'closed') ORDER BY a.id DESC LIMIT 1) AS done_by_name,
             (SELECT COALESCE(SUM(CASE WHEN ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, started_at, NOW()) ELSE seconds END), 0) FROM ticket_time_logs WHERE ticket_id = t.id) AS seconds,
             (SELECT COUNT(*) FROM ticket_comments WHERE ticket_id = t.id) AS comments,
             (SELECT COUNT(*) FROM ticket_attachments WHERE ticket_id = t.id) AS attachments,
