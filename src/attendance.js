@@ -3,7 +3,7 @@
 import config from './config.js'
 import { query } from './db.js'
 
-const { tzOffsetMinutes, minBreakMinutes, gapMinutes, lateMinutes } = config.attendance
+const { tzOffsetMinutes, minBreakMinutes, gapMinutes } = config.attendance
 // Office-time clock in 12-hour form (4:31 PM) for the texts people read.
 export const clock12 = ms => { const d = new Date(ms + tzOffsetMinutes * 60000); const h = d.getUTCHours(); return `${h % 12 || 12}:${String(d.getUTCMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}` }
 const unproductiveLimitMinutes = config.attendance.unproductiveLimitMinutes
@@ -211,7 +211,6 @@ export async function wfhDates(userId, from, to) {
 function markWfh(day) {
   day.wfh = true
   for (const p of [day.location?.in, day.location?.out, day.manual?.in, day.manual?.out]) if (p && p.place !== 'Office') { p.place = 'Work from home'; p.label = null }
-  if (day.flags) day.flags = day.flags.filter(f => f.code !== 'many_networks')
 }
 
 // What the desktop agent shows its user, so the web page matches it:
@@ -336,11 +335,6 @@ export function patternFlags(events, day) {
   const flags = []
   const real = events.filter(e => e.type !== 'break_reason')
 
-  // Sent late: events that reached the server long after they happened (offline, or edited before sending).
-  const late = real.filter(e => e.receivedAt && e.receivedAt - e.at > lateMinutes * MIN)
-  // A couple of late updates is normal (Wi-Fi drop); only flag when it happens a lot.
-  if (late.length >= 5) flags.push({ code: 'sent_late', text: `The computer was offline for a while, so ${late.length} updates reached the server late. The times are still correct.` })
-
   // PC clock: an event "happened" clearly after it arrived = the PC clock is ahead.
   const ahead = real.filter(e => e.receivedAt && e.at - e.receivedAt > 2 * MIN)
   if (ahead.length) flags.push({ code: 'clock', text: 'The computer clock is set wrong, so some times may be off.' })
@@ -403,7 +397,6 @@ async function dayFlags(userId, events, day, start, end) {
   // Local addresses (this PC itself, home/office routers) are not internet connections: leave them out.
   const local = ip => /^(::1|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::ffff:127\.|fe80:)/i.test(ip)
   const today = [...new Set(events.map(e => e.ip).filter(ip => ip && !local(ip)))]
-  if (today.length > 1) flags.push({ code: 'many_networks', text: `Used ${today.length} different internet connections today (for example office and home Wi-Fi, or a phone hotspot).` })
   if (today.length) {
     const before = await query(
       'SELECT DISTINCT ip FROM activity_events WHERE user_id = ? AND occurred_at >= ? AND occurred_at < ? AND ip IS NOT NULL',
