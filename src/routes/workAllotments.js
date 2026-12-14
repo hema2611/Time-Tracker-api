@@ -51,7 +51,28 @@ const doers = (w, emps) => emps.filter(e => assigned(w, e.id))
 // step so admin dashboards that read them stay correct.
 const DONE_STATUS = s => s === 'completed' || s === 'closed'
 
+// The reopen table creates itself (own connection, so never inside a caller's transaction), so
+// tasks keep working where migration 059 was not run yet.
+let reopensReady
+const ensureReopens = () => (reopensReady ||= query(`CREATE TABLE IF NOT EXISTS allot_task_reopens (
+  id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  item_id     INT UNSIGNED NOT NULL,
+  work_id     VARCHAR(36)  NOT NULL,
+  from_status VARCHAR(20)  NOT NULL,
+  to_status   VARCHAR(20)  NOT NULL,
+  by_user     INT UNSIGNED NULL,
+  at          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_atr_task (item_id, work_id),
+  CONSTRAINT fk_atr_item FOREIGN KEY (item_id) REFERENCES work_allotment_items(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`).catch(e => { reopensReady = null; throw e }))
+
 async function setTaskStatus(db, { itemId, wid, status, reason = null, userId = null, tester = null, assignees = [] }) {
+  // Leaving Completed / Closed is a reopen: record it so the task's time can be split per round.
+  const [prev] = await db.query('SELECT status FROM allot_work_status WHERE item_id = ? AND work_id = ?', [itemId, wid])
+  if (DONE_STATUS(prev?.status) && !DONE_STATUS(status)) {
+    await ensureReopens()
+    await db.query('INSERT INTO allot_task_reopens (item_id, work_id, from_status, to_status, by_user) VALUES (?, ?, ?, ?, ?)', [itemId, wid, prev.status, status, userId])
+  }
   await db.query(
     `INSERT INTO allot_work_status (item_id, work_id, status, returned_reason, moved_by, tested_by, completed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -65,6 +86,36 @@ async function setTaskStatus(db, { itemId, wid, status, reason = null, userId = 
   } else {
     await db.query('DELETE FROM allot_work_completions WHERE item_id = ? AND work_id = ?', [itemId, wid])
   }
+}
+
+// Reopened tasks' time split per round: Map "item_id:work_id" -> [{ n, at, by, from, to, seconds, people:[{name, seconds}] }].
+// Round 0 is the first round; round n starts at the nth reopen. Time goes to the round it started in.
+async function taskRounds(itemIds) {
+  if (!itemIds.length) return new Map()
+  await ensureReopens()
+  const IN = itemIds.map(() => '?').join(',')
+  const reopens = await query(`SELECT r.item_id, r.work_id, r.from_status, r.to_status, r.at, u.name AS by_name
+      FROM allot_task_reopens r LEFT JOIN users u ON u.id = r.by_user WHERE r.item_id IN (${IN}) ORDER BY r.id`, itemIds)
+  if (!reopens.length) return new Map()
+  const logs = await query(`SELECT i.id AS item_id, l.work_id, l.started_at, u.name AS user_name,
+        CASE WHEN l.ended_at IS NULL THEN TIMESTAMPDIFF(SECOND, l.started_at, NOW()) ELSE l.seconds END AS seconds
+      FROM allot_time_logs l JOIN work_allotment_items i ON i.allotment_id = l.allotment_id AND i.project_id = l.project_id
+      JOIN users u ON u.id = l.user_id
+     WHERE i.id IN (${IN}) AND l.work_id IN (${[...new Set(reopens.map(r => r.work_id))].map(() => '?').join(',')})`,
+    [...itemIds, ...new Set(reopens.map(r => r.work_id))])
+  const out = new Map()
+  for (const key of new Set(reopens.map(r => `${r.item_id}:${r.work_id}`))) {
+    const rs = reopens.filter(r => `${r.item_id}:${r.work_id}` === key)
+    const rounds = [{ n: 0 }, ...rs.map((r, i) => ({ n: i + 1, at: r.at, by: r.by_name, from: r.from_status, to: r.to_status }))]
+      .map(r => ({ ...r, seconds: 0, people: new Map() }))
+    for (const l of logs.filter(l => `${l.item_id}:${l.work_id}` === key)) {
+      const r = rounds[rs.filter(x => x.at <= l.started_at).length]
+      r.seconds += Number(l.seconds)
+      r.people.set(l.user_name, (r.people.get(l.user_name) || 0) + Number(l.seconds))
+    }
+    out.set(key, rounds.map(r => ({ ...r, people: [...r.people].map(([name, seconds]) => ({ name, seconds })) })))
+  }
+  return out
 }
 
 // Read the stored status for a set of items as a Map keyed "item_id:work_id".
@@ -489,6 +540,8 @@ r.get('/my-tasks', requirePerm('work_allotment', 'view'), async (req, res) => {
   for (const p of shown) for (const w of p.works) counts[w.status] = (counts[w.status] || 0) + 1
 
   const overdueCount = overdue.reduce((n, it) => n + it.works.length, 0)
+  const rounds = await taskRounds([...new Set([...projects, ...overdue].map(p => p.item_id))])
+  for (const p of [...projects, ...overdue]) for (const w of p.works) w.rounds = rounds.get(`${p.item_id}:${w.id}`) || null
   res.json({ projects, overdue, orphan_tickets: orphanTickets, can_self_allot: canSelfAllot, status_counts: counts, scope, overdue_count: overdueCount })
 })
 
