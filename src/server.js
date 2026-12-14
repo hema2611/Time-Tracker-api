@@ -24,6 +24,7 @@ import projectRoutes from './routes/projectMaster.js'
 import configRoutes from './routes/config.js'
 import holidayRoutes from './routes/holidays.js'
 import eventRoutes from './routes/events.js'
+import announcementRoutes from './routes/announcements.js'
 import permissionRoutes from './routes/permissions.js'
 import leaveRoutes from './routes/leaves.js'
 import projectRepoRoutes from './routes/projectRepositories.js'
@@ -93,6 +94,7 @@ app.use('/api/project-master', requireAuth, projectRoutes)
 app.use('/api/config', requireAuth, configRoutes)
 app.use('/api/holidays', holidayRoutes)
 app.use('/api/events', eventRoutes)
+app.use('/api/announcements', requireAuth, announcementRoutes)
 app.use('/api/leaves', requireAuth, leaveRoutes)
 app.use('/api/project-repositories', requireAuth, projectRepoRoutes)
 app.use('/api/reimbursements', requireAuth, reimbursementRoutes)

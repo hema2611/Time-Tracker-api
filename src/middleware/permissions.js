@@ -11,6 +11,7 @@ export const MODULES = [
   { group: 'Masters', key: 'project_repository', label: 'Project Repository' },
   { group: 'Events', key: 'holiday_calendar', label: 'Holiday Calendar' },
   { group: 'Events', key: 'events', label: 'Events' },
+  { group: 'Company', key: 'announcements', label: 'Announcements' },
   // Attendance: view only (nothing to create or edit here; the agent records the day).
   { group: 'Work', key: 'attendance', label: 'Attendance', actions: ['view'] },
   // Leave & Permission: view = own requests, create = apply, edit = approve / reject others.
@@ -32,7 +33,7 @@ export const MODULE_KEYS = MODULES.map(m => m.key)
 export const ACTIONS_FOR = Object.fromEntries(MODULES.map(m => [m.key, m.actions]))
 
 // A new role starts with these (view only); an admin can change them afterwards.
-export const DEFAULT_VIEW = ['holiday_calendar', 'events', 'attendance', 'leave', 'reimbursements', 'work_allotment', 'tickets']
+export const DEFAULT_VIEW = ['holiday_calendar', 'events', 'announcements', 'attendance', 'leave', 'reimbursements', 'work_allotment', 'tickets']
 // ...and may also create in these (apply for leave, submit a claim).
 export const DEFAULT_CREATE = ['leave', 'reimbursements', 'tickets']
 

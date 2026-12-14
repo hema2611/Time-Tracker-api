@@ -21,6 +21,13 @@ r.post('/read', async (req, res) => {
   res.json({ ok: true })
 })
 
+// Clear (delete) one of my notifications, or all of them when no id is given.
+r.post('/clear', async (req, res) => {
+  const { id } = z.object({ id: z.number().int().positive().optional() }).parse(req.body || {})
+  await query(`DELETE FROM notifications WHERE user_id = ?${id ? ' AND id = ?' : ''}`, id ? [req.user.id, id] : [req.user.id])
+  res.json({ ok: true })
+})
+
 // Reminder times (admins). Times are office time, HH:MM.
 const adminOnly = (req, res, next) => req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Only admins can change reminders.' })
 r.get('/reminders', adminOnly, async (req, res) => res.json(await getReminderSettings()))
