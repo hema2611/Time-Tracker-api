@@ -51,7 +51,12 @@ r.get('/', requirePerm('announcements', 'view'), async (req, res) => {
   const ids = [...new Set(rows.flatMap(x => { try { return JSON.parse(x.recipient_ids || '[]') } catch { return [] } }))]
   const people = ids.length ? await query(`SELECT id, name FROM users WHERE id IN (${ids.map(() => '?').join(',')})`, ids) : []
   const names = Object.fromEntries(people.map(p => [p.id, p.name]))
-  res.json({ announcements: rows.map(x => { let recipient_ids = [], attachments = []; try { recipient_ids = JSON.parse(x.recipient_ids || '[]') } catch {} try { attachments = JSON.parse(x.attachments || '[]') } catch {} return { ...x, body: safeHtml(x.body), attachments, recipient_ids, ...(mineOnly ? { recipient_ids: [], recipient_names: [] } : { recipient_names: recipient_ids.map(id => names[id]).filter(Boolean) }) } }) })
+  // Read state: mine (unread dot) and, for managers, who of the recipients opened each one.
+  const reads = rows.length ? await query(`SELECT announcement_id, user_id FROM announcement_reads WHERE announcement_id IN (${rows.map(() => '?').join(',')})`, rows.map(x => x.id)) : []
+  const readBy = new Map()
+  for (const x of reads) { if (!readBy.has(x.announcement_id)) readBy.set(x.announcement_id, new Set()); readBy.get(x.announcement_id).add(Number(x.user_id)) }
+  res.json({ announcements: rows.map(x => { let recipient_ids = [], attachments = []; try { recipient_ids = JSON.parse(x.recipient_ids || '[]') } catch {} try { attachments = JSON.parse(x.attachments || '[]') } catch {} const by = readBy.get(x.id) || new Set(), mine = recipient_ids.map(Number).includes(req.user.id)
+    return { ...x, body: safeHtml(x.body), attachments, recipient_ids, mine, read: !mine || by.has(req.user.id), ...(mineOnly ? {} : { read_names: recipient_ids.filter(id => by.has(Number(id))).map(id => names[id]).filter(Boolean) }), ...(mineOnly ? { recipient_ids: [], recipient_names: [] } : { recipient_names: recipient_ids.map(id => names[id]).filter(Boolean) }) } }) })
 })
 
 // Branded email around the announcement body (same look as the app's other emails).
@@ -116,6 +121,17 @@ r.post('/:id/resend', requirePerm('announcements', 'edit'), async (req, res) => 
   const [a] = await query('SELECT id, subject, body, recipient_ids, attachments FROM announcements WHERE id = ?', [req.params.id])
   if (!a) return res.status(404).json({ error: 'Announcement not found.' })
   res.json(await deliver({ ...a, recipient_ids: JSON.parse(a.recipient_ids || '[]'), attachments: JSON.parse(a.attachments || '[]') }, req.user.id))
+})
+
+// Mark read / unread (opening one marks it read); 'all' marks everything sent to me as read.
+r.post('/read', async (req, res) => {
+  const { id, read } = z.object({ id: z.union([z.number().int().positive(), z.literal('all')]), read: z.boolean().default(true) }).parse(req.body)
+  if (id === 'all') {
+    const mine = (await query('SELECT id, recipient_ids FROM announcements')).filter(a => JSON.parse(a.recipient_ids || '[]').map(Number).includes(req.user.id))
+    for (const a of mine) await query('INSERT IGNORE INTO announcement_reads (announcement_id, user_id) VALUES (?, ?)', [a.id, req.user.id])
+  } else if (read) await query('INSERT IGNORE INTO announcement_reads (announcement_id, user_id) SELECT id, ? FROM announcements WHERE id = ?', [req.user.id, id])
+  else await query('DELETE FROM announcement_reads WHERE announcement_id = ? AND user_id = ?', [id, req.user.id])
+  res.json({ ok: true })
 })
 
 r.get('/recipient-history', requirePerm('announcements', 'view'), async (_req, res) => {
