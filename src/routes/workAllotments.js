@@ -191,14 +191,28 @@ const fail = (status, message) => Object.assign(new Error(message), { status })
 const perms = req => req.perms.modules.work_allotment || {}
 const isAdmin = req => req.user?.role === 'admin'
 
-// AI: polish a single EOD point into a clear, correct sentence (optional, toggled on the UI).
+// AI: rewrite one project's EOD points (the "Write with AI" bar on the EOD form, styles as in Leave).
 r.post('/polish', requirePerm('work_allotment', 'view'), async (req, res) => {
-  const { text } = z.object({ text: z.string().trim().min(1, 'Nothing to improve.').max(1000) }).parse(req.body)
+  const { points, style } = z.object({
+    points: z.array(z.string().trim().max(1000)).min(1).max(40).transform(a => a.filter(Boolean)).refine(a => a.length, 'Type a point first.'),
+    style: z.enum(['write', 'polish', 'formal', 'shorter', 'simpler']).default('write'),
+  }).parse(req.body)
+  const HOW = {
+    write: 'Rewrite each note as one clear, professional sentence describing the work done.',
+    polish: 'Keep the wording close to the original. Only fix grammar, spelling and flow.',
+    formal: 'Make each point more formal, suitable for senior management.',
+    shorter: 'Make each point shorter, keeping every fact.',
+    simpler: 'Use simple, plain English anyone can read.',
+  }[style]
   const out = await aiGenerate(
-    `You are an editor for an employee's end-of-day work report. Rewrite the following note as ONE clear, grammatically correct, professional English sentence. Keep the original meaning exactly — do not add, remove or invent any detail. Do not add a trailing period if it is a fragment list item. Output only the corrected text, nothing else.\n\nNote:\n${text}`,
+    `You are an editor for an employee's end-of-day work report. ${HOW} Keep the meaning exactly: do not add, remove, merge or invent any detail, ticket number or name. Return ONLY a JSON array of strings, one per input point, in the same order (${points.length} items).\n\nPoints:\n${JSON.stringify(points)}`,
   )
   if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
-  res.json({ text: out.replace(/^["'\s]+|["'\s]+$/g, '') })
+  let list = null
+  try { list = JSON.parse(out.slice(out.indexOf('['), out.lastIndexOf(']') + 1)) } catch { /* below */ }
+  if (!Array.isArray(list) || list.length !== points.length || !list.every(x => typeof x === 'string' && x.trim()))
+    throw fail(502, 'The AI reply was not usable. Try again.')
+  res.json({ points: list.map(x => x.trim().slice(0, 1000)) })
 })
 
 // ---- Options ----
