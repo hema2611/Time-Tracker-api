@@ -205,7 +205,7 @@ r.post('/polish', requirePerm('work_allotment', 'view'), async (req, res) => {
     simpler: 'Use simple, plain English anyone can read.',
   }[style]
   const out = await aiGenerate(
-    `You are an editor for an employee's end-of-day work report. ${HOW} Keep the meaning exactly: do not add, remove, merge or invent any detail, ticket number or name. Return ONLY a JSON array of strings, one per input point, in the same order (${points.length} items).\n\nPoints:\n${JSON.stringify(points)}`,
+    `You are an editor for an employee's end-of-day work report. ${HOW} Keep the meaning exactly: do not add, merge or invent any detail, ticket number or name. If a point says the same thing more than once (pasted twice), say it once. Return ONLY a JSON array of strings, one per input point, in the same order (${points.length} items).\n\nPoints:\n${JSON.stringify(points)}`,
   )
   if (!out) throw fail(503, 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.')
   let list = null
