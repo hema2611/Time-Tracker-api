@@ -1,0 +1,25 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "tracker-api",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set PORT=4001&& npm --prefix C:/Users/Hp/Documents/GitHub/Time-Tracker-api run dev"],
+      "port": 4001,
+      "autoPort": false
+    },
+    {
+      "name": "tracker-web",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set WEB_PORT=5181&& set TRACKER_API=http://localhost:4001&& npm --prefix C:/Users/Hp/Documents/GitHub/Time-Tracker-web run dev"],
+      "port": 5181
+    },
+    {
+      "name": "agent-pages",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["C:/Users/Hp/AppData/Local/Temp/claude/8076cb9fa304efcd/1c5424ee-71cf-4e1a-90ee-8028dd8234a6/scratchpad/serve-agent.js"],
+      "port": 5190,
+      "autoPort": false
+    }
+  ]
+}

@@ -38,8 +38,9 @@ export const BREAK_REASONS = {
 const OFF = { shutdown: 'Shut down', agent_quit: 'Agent closed', agent_uninstall: 'Agent uninstalled', phone_out: 'Checked out' }
 
 // events: [{ type, at (ms), idleSince? (ms) }] sorted by time, all of the person's computers together.
-export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
-  const pieces = []
+// officeEvents: [{ from, to, label }] logged office events (Fun Friday...) that day; marked over whatever the PC showed.
+export function buildDay(events, { now = Date.now(), dayEnd, officeEvents = [] } = {}) {
+  let pieces = []
   let state = null, since = null, reason = '', lastAt = null
 
   const close = at => { if (state && at > since) pieces.push({ kind: state, start: since, end: at, reason }) }
@@ -86,6 +87,21 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
     }
   }
 
+  // A logged office event wins over whatever the PC showed: its stretch becomes its own "event" piece,
+  // only for people whose day started before the event and who had not checked out / gone offline by its start.
+  for (const ev of officeEvents) {
+    const there = pieces[0]?.start <= ev.from && pieces.some(p => p.kind !== 'offline' && p.end > ev.from)
+    if (!there) continue
+    const out = []
+    for (const p of pieces) {
+      if (p.end <= ev.from || p.start >= ev.to) { out.push(p); continue }
+      if (p.start < ev.from) out.push({ ...p, end: ev.from })
+      if (p.end > ev.to) out.push({ ...p, start: ev.to })
+    }
+    out.push({ kind: 'event', start: ev.from, end: ev.to, reason: ev.label })
+    pieces = out.sort((a, b) => a.start - b.start)
+  }
+
   // Short breaks count as work; then join touching pieces of the same kind.
   for (const p of pieces) if (p.kind === 'break' && !p.answered && p.end - p.start < minBreakMinutes * MIN) { p.kind = 'work'; p.reason = '' }
   // Idle (PC on and unlocked, no activity) is its own category, apart from real breaks
@@ -97,7 +113,7 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
     if (last && last.kind === p.kind && (last.reason || '') === (p.reason || '') && last.end >= p.start) last.end = Math.max(last.end, p.end)
     else merged.push({ ...p })
   }
-  while (merged.length && merged[merged.length - 1].kind !== 'work') merged.pop() // nothing after the last work counts
+  while (merged.length && !['work', 'event'].includes(merged[merged.length - 1].kind)) merged.pop() // nothing after the last work (or event) counts
 
   const work = merged.filter(p => p.kind === 'work')
   const sum = kind => Math.round(merged.filter(p => p.kind === kind).reduce((s, p) => s + p.end - p.start, 0) / MIN)
@@ -131,6 +147,7 @@ export function buildDay(events, { now = Date.now(), dayEnd } = {}) {
     workMinutes: sum('work'),
     idleMinutes: sum('idle'),
     breakMinutes: sum('break'),
+    eventMinutes: sum('event'),
     offlineMinutes: sum('offline'),
     pieces: merged.map(p => ({ kind: p.kind, start: iso(p.start), end: iso(p.end), reason: p.reason || undefined })),
   }
@@ -186,7 +203,7 @@ export async function dayFor(userId, date) {
   const raw = await eventsBetween(userId, start, end)
   const m = (await manualBetween(userId, start, end))[date]
   const events = withCheckouts(raw, m, end)
-  const day = buildDay(events, { dayEnd: end })
+  const day = buildDay(events, { dayEnd: end, officeEvents: (await officeEventsBetween(date, date))[date] })
   const offices = await officeNetworks()
   day.location = locationOf(events, day, offices)
   day.manual = manualSummary(m, day, offices, end, Date.now(), raw)
@@ -196,6 +213,21 @@ export async function dayFor(userId, date) {
   Object.assign(day, agentDetails(events, day))
   if ((await wfhDates(userId, date, date)).has(date)) markWfh(day)
   return day
+}
+
+// Office events with logged hours, by office date: { 'YYYY-MM-DD': [{ from, to, label }] } (UTC ms).
+export async function officeEventsBetween(from, to) {
+  const rows = await query(
+    `SELECT e.event_date, e.logged_start, e.logged_end, e.title, c.label AS type FROM events e
+       LEFT JOIN config_options c ON c.id = e.event_type_id
+      WHERE e.event_date BETWEEN ? AND ? AND e.logged_start IS NOT NULL AND e.logged_end IS NOT NULL`, [from, to])
+  const at = (date, t) => dayBounds(date)[0] + (+t.slice(0, 2) * 60 + +t.slice(3, 5)) * MIN
+  const out = {}
+  for (const r of rows) {
+    const date = String(r.event_date).slice(0, 10)
+    ;(out[date] ||= []).push({ from: at(date, r.logged_start), to: at(date, r.logged_end), label: `Event – ${r.type || r.title}` })
+  }
+  return out
 }
 
 // Approved work-from-home days (office dates) for one person in from..to.
@@ -479,9 +511,10 @@ export async function rangeFor(userId, from, to) {
   // A day with only a phone check-in (PC never on) is still a day to report.
   const dates = [...new Set([...Object.keys(byDay), ...Object.keys(manual)])].sort()
   const wfh = await wfhDates(userId, from, to)
+  const officeEvents = await officeEventsBetween(from, to)
   return dates.map(date => {
     const evs = withCheckouts(byDay[date] || [], manual[date], dayBounds(date)[1])
-    const day = buildDay(evs, { dayEnd: dayBounds(date)[1] })
+    const day = buildDay(evs, { dayEnd: dayBounds(date)[1], officeEvents: officeEvents[date] })
     day.location = locationOf(evs, day, offices)
     day.manual = manualSummary(manual[date], day, offices, dayBounds(date)[1], Date.now(), byDay[date] || [])
     const flagCount = patternFlags(evs, day).flags.length + (day.manual?.flags.length || 0) // quick checks only (no extra queries)

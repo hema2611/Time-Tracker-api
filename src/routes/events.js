@@ -5,6 +5,7 @@ import { requirePerm } from '../middleware/permissions.js'
 import { z } from 'zod'
 import { assertNotPast } from '../officeTime.js'
 import { query, transaction } from '../db.js'
+import { today } from '../attendance.js'
 import { mailParticipants, postToChat, chatEnabled } from '../eventNotify.js'
 
 const r = Router()
@@ -33,7 +34,7 @@ const normTime = t => (t ? t.slice(0, 5) : null)
 r.get('/', async (req, res) => {
   const rows = await query(
     `SELECT e.id, e.title, e.event_type_id, c.label AS event_type, e.event_date,
-            e.start_time, e.end_time, e.location, e.description, e.game_link, e.status,
+            e.start_time, e.end_time, e.location, e.description, e.game_link, e.status, e.logged_start, e.logged_end,
             GROUP_CONCAT(ea.employee_id) AS emp_ids
        FROM events e
        LEFT JOIN config_options c ON c.id = e.event_type_id
@@ -45,6 +46,8 @@ r.get('/', async (req, res) => {
     ...r,
     start_time: normTime(r.start_time),
     end_time: normTime(r.end_time),
+    logged_start: normTime(r.logged_start),
+    logged_end: normTime(r.logged_end),
     employee_ids: r.emp_ids ? r.emp_ids.split(',').map(Number) : [],
   }))
   res.json({ events })
@@ -116,6 +119,20 @@ r.put('/:id', async (req, res) => {
   // Only people newly added to the event get the invitation.
   const added = [...new Set(b.employee_ids)].filter(x => !before.includes(x))
   res.json({ ok: true, ...(await notify(Number(req.params.id), type, b, added, { chat: false })) })
+})
+
+// Record (or clear, with nulls) when the event really ran. Allowed after the event, unlike other edits.
+const hoursSchema = z.object({ logged_start: timeStr, logged_end: timeStr })
+  .refine(v => !v.logged_start === !v.logged_end, { message: 'Give both start and end, or neither.', path: ['logged_end'] })
+  .refine(v => !v.logged_start || v.logged_end > v.logged_start, { message: 'End time must be after start time.', path: ['logged_end'] })
+// Events edit access (whoever manages events) logs the hours.
+r.put('/:id/hours', async (req, res) => {
+  const b = hoursSchema.parse(req.body)
+  const [ev] = await query('SELECT event_date FROM events WHERE id = ?', [req.params.id])
+  if (!ev) return res.status(404).json({ error: 'Event not found.' })
+  if (b.logged_start && String(ev.event_date).slice(0, 10) > today()) return res.status(400).json({ error: 'Log the hours once the event has happened.' })
+  await query('UPDATE events SET logged_start = ?, logged_end = ?, logged_by = ? WHERE id = ?', [b.logged_start, b.logged_end, b.logged_start ? req.user.id : null, req.params.id])
+  res.json({ ok: true })
 })
 
 r.delete('/:id', async (req, res) => {
