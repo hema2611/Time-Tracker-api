@@ -1,4 +1,5 @@
-// 4-digit login PINs: generate, save (hashed on the login, readable on the employee), and email.
+// 4-digit login PINs: generate, save (keyed hash only, never the PIN itself), and email.
+import 'dotenv/config'
 import crypto from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import fs from 'node:fs'
@@ -8,20 +9,28 @@ import { sendMail } from './mailer.js'
 
 export const newPin = () => String(crypto.randomInt(0, 10000)).padStart(4, '0')
 export const isPin = v => /^\d{4}$/.test(String(v || ''))
+// The PIN is stored only as a keyed hash: same PIN -> same hash, so sign-in can still find the person by PIN alone,
+// but a database copy can't be read back without PIN_SECRET (lose that secret and every PIN stops working).
+const secret = process.env.PIN_SECRET
+if (!secret) throw new Error('Missing PIN_SECRET in .env')
+export const pinHash = pin => crypto.createHmac('sha256', secret).update(String(pin)).digest('hex')
+// shortcut: also matches a not-yet-hashed PIN; drop the raw value once scripts/hash-pins.js has run on every DB.
+export const pinKeys = pin => [pinHash(pin), String(pin)]
 
 // Gives the login a new PIN, never one another employee already has (sign-in is by PIN alone). Returns the PIN.
 export async function setPin(db, userId) {
   let pin
   for (let tries = 0; ; tries++) {
     pin = newPin()
-    const [taken] = await db.query('SELECT 1 FROM users WHERE login_pin = ? AND id <> ? UNION SELECT 1 FROM employees WHERE login_pin = ? AND (user_id IS NULL OR user_id <> ?)', [pin, userId, pin, userId])
+    const k = pinKeys(pin)
+    const [taken] = await db.query('SELECT 1 FROM users WHERE login_pin IN (?, ?) AND id <> ? UNION SELECT 1 FROM employees WHERE login_pin IN (?, ?) AND (user_id IS NULL OR user_id <> ?)', [...k, userId, ...k, userId])
     if (!taken) break
     if (tries > 200) throw Object.assign(new Error('Could not find a free PIN. Try again.'), { status: 500 })
   }
   // A new PIN also ends every session, so the account is free to sign in again (see sessionBusy).
   await db.query('UPDATE users SET password_hash = ?, must_change_password = 0, password_changed_at = UTC_TIMESTAMP(), session_token = NULL, phone_session_token = NULL WHERE id = ?', [await bcrypt.hash(pin, 10), userId])
-  await db.query('UPDATE users SET login_pin = ? WHERE id = ?', [pin, userId])
-  await db.query('UPDATE employees SET login_pin = ? WHERE user_id = ?', [pin, userId])
+  await db.query('UPDATE users SET login_pin = ? WHERE id = ?', [pinHash(pin), userId])
+  await db.query('UPDATE employees SET login_pin = ? WHERE user_id = ?', [pinHash(pin), userId])
   return pin
 }
 

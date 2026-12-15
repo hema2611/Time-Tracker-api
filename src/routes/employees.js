@@ -135,9 +135,9 @@ r.put('/me', async (req, res) => {
     await db.query('UPDATE users SET name = ?, email = ? WHERE id = ?', [body.name, body.email, req.user.id])
     await audit(db, req, 'profile_updated', 'employee', emp.id, {})
   })
-  // A changed email gets the same login PIN, so the person can sign in with the new address.
+  // A changed email gets a new PIN mailed there (the old one can't be read back: only its hash is stored).
   const moved = String(req.user.email || '').trim().toLowerCase() !== String(body.email).trim().toLowerCase()
-  const pin = moved && emp.login_pin ? { mailed: await mailPin({ name: body.name, email: body.email }, emp.login_pin) } : null
+  const pin = moved && emp.login_pin ? { mailed: await mailPin({ name: body.name, email: body.email }, await setPin({ query }, req.user.id)) } : null
   res.json({ ok: true, pin })
 })
 r.post('/me/photo', upload.single('file'), async (req, res) => {
@@ -252,9 +252,9 @@ async function syncLogin(db, req, empId, body) {
     await audit(db, req, 'login_updated', 'user', userId, { employee: empId, role: body.access_role, status })
     // Editing never changes an existing PIN. Only a login that has no PIN yet gets one (and the email).
     const [has] = await db.query('SELECT login_pin FROM employees WHERE id = ?', [empId])
-    // A changed email gets the same PIN, so the person can sign in with the new address.
+    // A changed email gets a new PIN mailed there (only the old one's hash is stored).
     const moved = old && String(old.email).trim().toLowerCase() !== String(body.email).trim().toLowerCase()
-    if (has?.login_pin) return moved && status === 'active' ? { mailed: await mailPin({ name: body.name, email: body.email }, has.login_pin) } : null
+    if (has?.login_pin) return moved && status === 'active' ? { mailed: await mailPin({ name: body.name, email: body.email }, await setPin(db, userId)) } : null
     const pin = await setPin(db, userId)
     return { mailed: status === 'active' ? await mailPin({ name: body.name, email: body.email }, pin) : false }
   }

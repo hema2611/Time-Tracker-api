@@ -149,7 +149,8 @@ r.post('/:id/resend-client-pins', requirePerm('projects', 'edit'), async (req, r
           [email.split('@')[0], email, await bcrypt.hash(crypto.randomBytes(16).toString('hex'), 10), req.user.id])
         u = { id: insertId, name: email.split('@')[0], email }
       } else if (u.role === 'client' && u.status !== 'active') await tx.query("UPDATE users SET status = 'active' WHERE id = ?", [u.id])
-      out.push({ name: u.name, email: u.email, pin: u.login_pin || await setPin(tx, u.id), why: u.role === 'client' || !u.role ? 'client' : 'new' })
+      // Only the PIN's hash is stored, so a re-invite gets a fresh PIN.
+      out.push({ name: u.name, email: u.email, pin: await setPin(tx, u.id), why: u.role === 'client' || !u.role ? 'client' : 'new' })
     }
     return out
   })

@@ -11,6 +11,7 @@ import { allotState, closeOpen, stopAllTimers, pauseIdle, resumeIdle } from '../
 import { manualCheck, undoCheckout, checkState } from './attendance.js'
 import { runTicketTimer } from './tickets.js'
 import config from '../config.js'
+import { pinKeys } from '../pin.js'
 import { toDbTime } from '../officeTime.js'
 import { publicConfig, deviceChannel, authorize } from '../realtime.js'
 
@@ -48,7 +49,7 @@ r.post('/pair', pairLimit, async (req, res) => {
   if (b.pin) {
     // Each PIN belongs to one employee; look them up by it, then check it against the stored hash.
     ;[user] = await query(
-      "SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin = ? AND u.role <> 'client'", [b.pin])
+      "SELECT u.* FROM employees e JOIN users u ON u.id = e.user_id WHERE e.login_pin IN (?, ?) AND u.role <> 'client'", pinKeys(b.pin))
     ok = user?.password_hash && await bcrypt.compare(b.pin, user.password_hash)
     if (!ok) {
       await audit(db, req, 'agent_pair_failed', 'user', user?.id ?? null, { device: b.deviceName })

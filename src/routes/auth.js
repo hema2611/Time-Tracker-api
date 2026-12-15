@@ -7,7 +7,7 @@ import { sendMail } from '../mailer.js'
 import rateLimit from 'express-rate-limit'
 import { z } from 'zod'
 import { query, audit } from '../db.js'
-import { isPin, setPin, mailPin } from '../pin.js'
+import { isPin, pinKeys, setPin, mailPin } from '../pin.js'
 import { COOKIE, cookieOptions, signSession, startSession, endSession, publicUser, requireAuth, sessionBusy, BUSY_MSG } from '../middleware/auth.js'
 import { isProtectedUser } from '../protected.js'
 
@@ -23,8 +23,8 @@ r.post('/login', async (req, res) => {
   if (!isPin(password)) return res.status(400).json({ error: 'Enter your 4-digit PIN.' })
   const [user] = await query(
     `SELECT u.*, (SELECT COALESCE(r.is_qa, 0) FROM employees e JOIN roles r ON r.id = e.role_id WHERE e.user_id = u.id LIMIT 1) AS is_qa
-       FROM users u WHERE u.login_pin = ?`, [password])
-  // The readable copy finds the person; the hashed one must agree.
+       FROM users u WHERE u.login_pin IN (?, ?)`, pinKeys(password))
+  // The keyed hash finds the person; the bcrypt hash must agree.
   const ok = user?.password_hash && await bcrypt.compare(password, user.password_hash)
   if (!ok) {
     await audit(db, req, 'login_failed', 'user', null, {})
