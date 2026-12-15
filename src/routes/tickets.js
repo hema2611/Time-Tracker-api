@@ -26,7 +26,7 @@ export const TYPES = ['bug', 'change', 'feature', 'improvement', 'task', 'new_wo
 export const PRIORITIES = ['low', 'medium', 'high', 'critical']
 export const STATUSES = ['open', 'in_progress', 'dev_completed', 'in_testing', 'completed', 'closed']
 export const REPORTERS = ['client', 'internal_testing', 'internal_team']
-const LABEL = { open: 'Open', in_progress: 'In Progress', dev_completed: 'Dev Completed', in_testing: 'In Testing', completed: 'Completed', closed: 'Closed' }
+const LABEL = { open: 'Open', in_progress: 'In Progress', dev_completed: 'Work Completed', in_testing: 'In Testing', completed: 'Completed', closed: 'Closed' }
 const DONE = "('completed','closed')"
 
 const fail = (status, message) => Object.assign(new Error(message), { status })
