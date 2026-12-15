@@ -100,8 +100,8 @@ async function checkRole(body) {
   if (!role) throw Object.assign(new Error('Select a role.'), { status: 400 })
   if (role.department_id !== body.department_id) throw Object.assign(new Error('This role is not in the selected department.'), { status: 400 })
 }
-const parse = b => {
-  const body = empSchema.parse(b)
+const parse = (b, schema = empSchema) => {
+  const body = schema.parse(b)
   if (body.laptop_type === 'personal') body.laptop_code = null
   // Only the accessories that belong to the chosen system are kept.
   const fits = body.laptop_type === 'desktop' ? DESKTOP_ASSETS : LAPTOP_ASSETS
@@ -125,8 +125,8 @@ r.put('/me', async (req, res) => {
   if (await isProtectedUser(query, req.user.id)) return res.status(403).json({ error: LOCK_MSG })
   const [emp] = await query('SELECT * FROM employees WHERE user_id = ?', [req.user.id])
   if (!emp) return res.status(404).json({ error: 'No employee record is linked to your login.' })
-  // The locked fields come from the record, so the same rules as the admin's form apply to the rest.
-  const body = parse({ ...req.body, emp_no: emp.emp_no, role_id: emp.role_id, join_date: String(emp.join_date).slice(0, 10), access_role: emp.access_role, department_id: emp.department_id })
+  // Admin-only fields (joining date, role…) aren't checked here: a new hire has them blank and can't fill them in.
+  const body = parse(req.body, empSchema.omit(Object.fromEntries(LOCKED.map(k => [k, true]))))
   const [dupMail] = await query('SELECT id FROM users WHERE email = ? AND id <> ?', [body.email, req.user.id])
   if (dupMail) return res.status(409).json({ error: 'This email is already used by another login.' })
   await transaction(async db => {
