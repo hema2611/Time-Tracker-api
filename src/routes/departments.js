@@ -18,7 +18,7 @@ r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView
   const activeOnly = req.query.status === 'active'
   const rows = await query(
     `SELECT d.id, d.name, d.status, d.created_at, d.updated_at, (SELECT COUNT(*) FROM roles r WHERE r.department_id = d.id) AS role_count
-       FROM departments d ${activeOnly ? "WHERE d.status = 'active'" : ''} ORDER BY d.name`)
+       FROM departments d ${activeOnly ? "WHERE d.status = 'active' ORDER BY d.name" : 'ORDER BY d.id DESC'}`)
   res.json({ departments: rows })
 })
 

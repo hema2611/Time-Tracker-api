@@ -25,7 +25,7 @@ r.get('/', (req, res, next) => (req.query.status === 'active' ? next() : canView
   const rows = await query(
     `SELECT r.id, r.name, r.department_id, d.name AS department_name, r.is_qa, r.is_system, r.status, r.created_at, r.updated_at
        FROM roles r LEFT JOIN departments d ON d.id = r.department_id
-       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY d.name, r.name`, args)
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${activeOnly ? 'd.name, r.name' : 'r.id DESC'}`, args)
   res.json({ roles: rows })
 })
 

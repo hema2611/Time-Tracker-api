@@ -50,7 +50,7 @@ const docOut = d => ({ id: d.id, name: d.original_name, size: d.size_bytes, mime
 r.get('/', requirePerm('projects', 'view'), async (req, res) => {
   const activeOnly = req.query.status === 'active'
   const [rows, clients, members, docs] = await Promise.all([
-    query(`SELECT id, ${COLS.join(', ')}, created_at, updated_at FROM project_master ${activeOnly ? "WHERE status = 'active'" : ''} ORDER BY name`),
+    query(`SELECT id, ${COLS.join(', ')}, created_at, updated_at FROM project_master ${activeOnly ? "WHERE status = 'active' ORDER BY name" : 'ORDER BY id DESC'}`),
     query('SELECT pc.project_id, u.email FROM project_clients pc JOIN users u ON u.id = pc.user_id ORDER BY u.email'),
     // QA / testers are virtual members of every active project (never stored as rows), so they show on each team.
     query(`SELECT project_id, id, name, photo, emp_no, email, role_name, is_qa FROM (

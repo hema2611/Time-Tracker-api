@@ -15,7 +15,7 @@ const r = Router()
 
 // Leave allowance per calendar year comes from the active leave types (pending + approved count against it).
 async function leaveTypes(db, all = false) {
-  return db.query(`SELECT id, name, days_per_year, status FROM leave_types ${all ? '' : "WHERE status = 'active'"} ORDER BY name`)
+  return db.query(`SELECT id, name, days_per_year, status FROM leave_types ${all ? 'ORDER BY id DESC' : "WHERE status = 'active' ORDER BY name"}`)
 }
 const totalQuota = types => types.filter(t => t.status === 'active').reduce((n, t) => n + Number(t.days_per_year), 0)
 const COUNTED = "('pending','approved')"
