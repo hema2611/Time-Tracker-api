@@ -50,7 +50,7 @@ export function buildDay(events, { now = Date.now(), dayEnd, officeEvents = [] }
   const answers = []
   for (const e of events) {
     if (e.type === 'break_reason') { answers.push(e); continue } // applied after the pieces are built
-    if (e.type === 'flagged_use' || e.type === 'location' || e.type === 'agent_installed') continue // reported apart; they never change work/idle/break
+    if (e.type === 'flagged_use' || e.type === 'location' || e.type === 'agent_installed' || e.type.startsWith('presence_')) continue // reported apart; they never change work/idle/break
     // No sign of life for too long while "working": the agent was not running (or the PC was off).
     if (state === 'work' && lastAt !== null && e.at - lastAt > gapMinutes * MIN) {
       go('offline', lastAt + MIN, 'Agent not running')

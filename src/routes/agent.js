@@ -20,7 +20,7 @@ const r = Router()
 const db = { query }
 const sha256 = s => crypto.createHash('sha256').update(s).digest('hex')
 
-const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed', 'agent_update_available', 'agent_update_ready']
+const EVENT_TYPES = ['agent_start', 'agent_quit', 'heartbeat', 'suspend', 'resume', 'lock', 'unlock', 'idle_start', 'idle_end', 'shutdown', 'break_reason', 'flagged_use', 'location', 'agent_uninstall', 'agent_installed', 'agent_update_available', 'agent_update_ready', 'presence_asked', 'presence_confirmed', 'presence_missed', 'presence_dismissed']
 // Accepted (so they never block the agent's queue) but not saved.
 const NOT_STORED = new Set(['agent_update_available', 'agent_update_ready'])
 
