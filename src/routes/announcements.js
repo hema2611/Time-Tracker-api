@@ -7,6 +7,7 @@ import { query, transaction } from '../db.js'
 import { requirePerm, permissionsFor } from '../middleware/permissions.js'
 import { sendMail } from '../mailer.js'
 import { notify } from '../notify.js'
+import { aiGenerate } from '../aiHelper.js'
 
 const r = Router()
 const schema = z.object({
@@ -132,6 +133,41 @@ r.post('/read', async (req, res) => {
   } else if (read) await query('INSERT IGNORE INTO announcement_reads (announcement_id, user_id) SELECT id, ? FROM announcements WHERE id = ?', [req.user.id, id])
   else await query('DELETE FROM announcement_reads WHERE announcement_id = ? AND user_id = ?', [id, req.user.id])
   res.json({ ok: true })
+})
+
+// AI: rough notes -> subject + a clear announcement body (styles like the Leave letter).
+// The AI writes plain text; paragraphs and "- " bullet lines become safe HTML here.
+r.post('/write', requirePerm('announcements', ['create', 'edit']), async (req, res) => {
+  const { text, style } = z.object({
+    text: z.string().trim().min(3, 'Type a few words about the announcement first.').max(4000),
+    style: z.enum(['write', 'polish', 'formal', 'shorter', 'simpler', 'warmer']).default('write'),
+  }).parse(req.body)
+  const HOW = {
+    write: 'Turn the notes into a clear, friendly, professional company announcement: a short opening line, the key details, and what people should do (if the notes say so).',
+    polish: 'Keep the wording close to the original. Only fix grammar, spelling and flow.',
+    formal: 'Make it more formal, suitable for an official company notice.',
+    shorter: 'Make it shorter, keeping every fact, date, time and place.',
+    simpler: 'Use simple, plain English with short sentences anyone can read.',
+    warmer: 'Make it warmer and friendlier, still professional.',
+  }[style]
+  const out = await aiGenerate(`You write internal announcements for a company's employees. ${HOW}
+Use only facts from the notes: do not invent dates, times, places, names, rules or promises. Keep every date, time and place from the notes exactly.
+Return ONLY JSON: {"subject": "<email subject, max 10 words, no quotes>", "body": "<the announcement text>"}.
+In "body": no greeting like "Dear all" and no sign-off; separate paragraphs with a blank line; put a list as lines starting with "- ".
+
+Notes:
+${text}`)
+  if (!out) return res.status(503).json({ error: 'AI is not configured. Add GROQ_API_KEY to .env to enable this feature.' })
+  let j = null
+  try { j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)) } catch { /* below */ }
+  if (!j || typeof j.body !== 'string' || !j.body.trim()) return res.status(502).json({ error: 'The AI reply was not usable. Try again.' })
+  const html = j.body.trim().split(/\n\s*\n/).map(block => {
+    const lines = block.split('\n').map(l => l.trim()).filter(Boolean)
+    return lines.every(l => /^[-•*]\s+/.test(l))
+      ? `<ul>${lines.map(l => `<li>${esc(l.replace(/^[-•*]\s+/, ''))}</li>`).join('')}</ul>`
+      : `<p>${lines.map(esc).join('<br>')}</p>`
+  }).join('')
+  res.json({ subject: String(j.subject || '').trim().replace(/^["']|["']$/g, '').slice(0, 200), body: html }) // built only from escaped text; the email is cleaned again on send
 })
 
 r.get('/recipient-history', requirePerm('announcements', 'view'), async (_req, res) => {
